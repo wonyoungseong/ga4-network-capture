@@ -181,23 +181,39 @@ export const SchemaStorage = {
 
 /**
  * Parameter Settings Storage API
- * Stores parameter collection settings per event
+ * Stores parameter collection settings with different scopes
  *
  * Status types:
  * - "optional": Parameter may or may not be collected (선택 수집)
- * - "excluded": Parameter should NOT be collected (미수집 정상)
+ * - "excluded": Parameter should NOT be collected (미수집)
+ *
+ * Scopes:
+ * - Common params: Stored under "_common" key (global for all events)
+ * - Event params: Stored under event name (per-event)
+ * - Item params: Stored under "_items" key (global for all events)
  *
  * Structure: {
- *   "eventName": {
- *     "paramName": {
- *       type: "common"|"event"|"item",
- *       status: "optional"|"excluded",
- *       setAt: "ISO date"
- *     }
- *   }
+ *   "_common": { "paramName": { status, setAt } },
+ *   "_items": { "paramName": { status, setAt } },
+ *   "eventName": { "paramName": { status, setAt } }
  * }
  */
+const SCOPE_COMMON = '_common';
+const SCOPE_ITEMS = '_items';
+
 export const OptionalParamsStorage = {
+  /**
+   * Get storage key based on param type
+   * @param {string} paramType - 'common', 'event', or 'item'
+   * @param {string} eventName - Event name (used only for 'event' type)
+   * @returns {string} Storage key
+   */
+  getStorageKey(paramType, eventName) {
+    if (paramType === 'common') return SCOPE_COMMON;
+    if (paramType === 'item') return SCOPE_ITEMS;
+    return eventName; // 'event' type uses event name
+  },
+
   /**
    * Load all param settings
    * @returns {Promise<Object>} Param settings map
@@ -250,8 +266,8 @@ export const OptionalParamsStorage = {
   },
 
   /**
-   * Set a parameter status for an event
-   * @param {string} eventName - Event name
+   * Set a parameter status
+   * @param {string} eventName - Event name (used for 'event' type scope)
    * @param {string} paramName - Parameter name
    * @param {string} paramType - Parameter type: "common", "event", or "item"
    * @param {string} status - Status: "optional" or "excluded"
@@ -259,11 +275,12 @@ export const OptionalParamsStorage = {
    */
   async setParamStatus(eventName, paramName, paramType = 'event', status = 'optional') {
     const paramSettings = await this.load();
-    if (!paramSettings[eventName]) {
-      paramSettings[eventName] = {};
+    const storageKey = this.getStorageKey(paramType, eventName);
+
+    if (!paramSettings[storageKey]) {
+      paramSettings[storageKey] = {};
     }
-    paramSettings[eventName][paramName] = {
-      type: paramType,
+    paramSettings[storageKey][paramName] = {
       status: status,
       setAt: new Date().toISOString()
     };
@@ -272,62 +289,91 @@ export const OptionalParamsStorage = {
 
   /**
    * Remove setting for a parameter (reset to required)
-   * @param {string} eventName - Event name
+   * @param {string} eventName - Event name (used for 'event' type scope)
    * @param {string} paramName - Parameter name
+   * @param {string} paramType - Parameter type: "common", "event", or "item"
    * @returns {Promise<void>}
    */
-  async removeParamStatus(eventName, paramName) {
+  async removeParamStatus(eventName, paramName, paramType = 'event') {
     const paramSettings = await this.load();
-    if (paramSettings[eventName]) {
-      delete paramSettings[eventName][paramName];
-      if (Object.keys(paramSettings[eventName]).length === 0) {
-        delete paramSettings[eventName];
+    const storageKey = this.getStorageKey(paramType, eventName);
+
+    if (paramSettings[storageKey]) {
+      delete paramSettings[storageKey][paramName];
+      if (Object.keys(paramSettings[storageKey]).length === 0) {
+        delete paramSettings[storageKey];
       }
       await this.save(paramSettings);
     }
   },
 
   /**
-   * Get the status of a parameter for an event
-   * @param {string} eventName - Event name
+   * Get the status of a parameter
+   * @param {string} eventName - Event name (used for 'event' type scope)
    * @param {string} paramName - Parameter name
+   * @param {string} paramType - Parameter type: "common", "event", or "item"
    * @returns {Promise<string|null>} Status ("optional", "excluded") or null if required
    */
-  async getParamStatus(eventName, paramName) {
+  async getParamStatus(eventName, paramName, paramType = 'event') {
     const paramSettings = await this.load();
-    return paramSettings[eventName]?.[paramName]?.status || null;
+    const storageKey = this.getStorageKey(paramType, eventName);
+    return paramSettings[storageKey]?.[paramName]?.status || null;
   },
 
   /**
-   * Check if a parameter is optional for an event
+   * Check if a parameter is optional
    * @param {string} eventName - Event name
    * @param {string} paramName - Parameter name
+   * @param {string} paramType - Parameter type
    * @returns {Promise<boolean>}
    */
-  async isOptional(eventName, paramName) {
-    const status = await this.getParamStatus(eventName, paramName);
+  async isOptional(eventName, paramName, paramType = 'event') {
+    const status = await this.getParamStatus(eventName, paramName, paramType);
     return status === 'optional';
   },
 
   /**
-   * Check if a parameter is excluded for an event
+   * Check if a parameter is excluded
    * @param {string} eventName - Event name
    * @param {string} paramName - Parameter name
+   * @param {string} paramType - Parameter type
    * @returns {Promise<boolean>}
    */
-  async isExcluded(eventName, paramName) {
-    const status = await this.getParamStatus(eventName, paramName);
+  async isExcluded(eventName, paramName, paramType = 'event') {
+    const status = await this.getParamStatus(eventName, paramName, paramType);
     return status === 'excluded';
   },
 
   /**
-   * Get all param settings for an event
+   * Get all param settings for an event (merges common, event, and item settings)
    * @param {string} eventName - Event name
-   * @returns {Promise<Object>} Map of param names to their settings
+   * @returns {Promise<Object>} Merged map of param names to their settings
    */
   async getForEvent(eventName) {
     const paramSettings = await this.load();
-    return paramSettings[eventName] || {};
+    return {
+      common: paramSettings[SCOPE_COMMON] || {},
+      event: paramSettings[eventName] || {},
+      items: paramSettings[SCOPE_ITEMS] || {}
+    };
+  },
+
+  /**
+   * Get common param settings (global)
+   * @returns {Promise<Object>}
+   */
+  async getCommonSettings() {
+    const paramSettings = await this.load();
+    return paramSettings[SCOPE_COMMON] || {};
+  },
+
+  /**
+   * Get item param settings (global)
+   * @returns {Promise<Object>}
+   */
+  async getItemSettings() {
+    const paramSettings = await this.load();
+    return paramSettings[SCOPE_ITEMS] || {};
   },
 
   /**

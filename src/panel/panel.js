@@ -25,7 +25,7 @@ let requests = [];
 let selectedRequest = null;
 let eventTypes = new Set();
 let currentSchema = null;
-let currentParamSettings = {}; // { eventName: { paramName: { status, type } } }
+let currentParamSettings = {}; // { _common: {...}, _items: {...}, eventName: {...} }
 
 // Visit tracking state
 const visits = new Map(); // visitId -> { screenshotId, url, timestamp, blobUrl, hasScreenshot }
@@ -1198,25 +1198,27 @@ function renderSchemaTabsHTML(event, eventSchema, products = {}, ga4Common = {})
   const actualParams = event.params || {};
   const uniqueId = `schema-tabs-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
-  // Get param settings for this event
-  const paramSettings = currentParamSettings[eventName] || {};
+  // Get param settings from different scopes
+  const commonSettings = currentParamSettings['_common'] || {};  // Global for all events
+  const eventSettings = currentParamSettings[eventName] || {};   // Per-event
+  const itemSettings = currentParamSettings['_items'] || {};     // Global for all items
 
   // 1. Common Parameters (from schema.commonParameters)
   const commonParams = (currentSchema.commonParameters || []).filter(p =>
     !p.isUserProperty && p.name !== 'items' && p.name !== 'ecommerce'
   );
   const commonParamNames = new Set(commonParams.map(p => p.name));
-  const commonResults = analyzeParams(commonParams, actualParams, ga4Common, new Set(), paramSettings);
+  const commonResults = analyzeParams(commonParams, actualParams, ga4Common, new Set(), commonSettings);
 
   // 2. Event Parameters (from eventSchema.parameters, excluding items/ecommerce)
   const eventParams = (eventSchema.parameters || []).filter(p =>
     p.name !== 'items' && p.name !== 'ecommerce' && !p.isUserProperty
   );
-  const eventResults = analyzeParams(eventParams, actualParams, ga4Common, commonParamNames, paramSettings);
+  const eventResults = analyzeParams(eventParams, actualParams, ga4Common, commonParamNames, eventSettings);
 
   // 3. Items (from eventSchema.itemsSchema)
   const itemsSchema = eventSchema.itemsSchema || [];
-  const itemsResults = analyzeItems(itemsSchema, products, paramSettings);
+  const itemsResults = analyzeItems(itemsSchema, products, itemSettings);
 
   // Calculate adjusted counts (excluding excluded params from total, optional from error count)
   const commonAdjusted = getAdjustedCounts(commonResults);
@@ -1396,9 +1398,8 @@ function analyzeItems(itemsSchema, products, paramSettings = {}) {
         foundValue = product[schemaProp];
       }
 
-      // Get saved status for this item property (stored as "item:propName" or just "propName")
-      const itemParamKey = `item:${schemaProp}`;
-      const savedStatus = paramSettings[itemParamKey]?.status || paramSettings[schemaProp]?.status || null;
+      // Get saved status for this item property (stored in _items scope by property name)
+      const savedStatus = paramSettings[schemaProp]?.status || null;
 
       if (found && foundValue !== null && foundValue !== undefined && foundValue !== '') {
         props.push({ name: schemaProp, value: foundValue, status: 'present', paramStatus: savedStatus });
@@ -1465,6 +1466,8 @@ function renderParamsList(params, eventName = '', paramType = 'event') {
     if (p.status === 'missing' && eventName) {
       const optionalActive = p.paramStatus === 'optional' ? 'active' : '';
       const excludedActive = p.paramStatus === 'excluded' ? 'active' : '';
+      // Different tooltips based on scope
+      const scopeHint = paramType === 'common' ? ' (모든 이벤트에 적용)' : '';
       toggleButtons = `
         <span class="param-toggle-btns">
           <button class="param-toggle-btn optional ${optionalActive}"
@@ -1472,13 +1475,13 @@ function renderParamsList(params, eventName = '', paramType = 'event') {
                   data-param="${p.name}"
                   data-type="${paramType}"
                   data-action="optional"
-                  title="선택 수집 (있어도 되고 없어도 됨)">선택</button>
+                  title="선택 수집${scopeHint}">선택</button>
           <button class="param-toggle-btn excluded ${excludedActive}"
                   data-event="${eventName}"
                   data-param="${p.name}"
                   data-type="${paramType}"
                   data-action="excluded"
-                  title="미수집 정상 (수집하지 않는게 맞음)">정상</button>
+                  title="미수집${scopeHint}">미수집</button>
         </span>
       `;
     }
@@ -1489,7 +1492,7 @@ function renderParamsList(params, eventName = '', paramType = 'event') {
       if (p.paramStatus === 'optional') {
         valueDisplay = '<span class="missing-value optional-value">(선택 수집)</span>';
       } else if (p.paramStatus === 'excluded') {
-        valueDisplay = '<span class="missing-value excluded-value">(미수집 정상)</span>';
+        valueDisplay = '<span class="missing-value excluded-value">(미수집)</span>';
       } else {
         valueDisplay = '<span class="missing-value">(미수집)</span>';
       }
@@ -1596,26 +1599,25 @@ function renderItemsPanel(itemsSchema, products, itemsResults, eventName = '') {
             }
           }
 
-          // Toggle buttons for missing items
+          // Toggle buttons for missing items (stored globally in _items scope)
           let toggleButtons = '';
           if (p.status === 'missing' && eventName) {
-            const itemParamKey = `item:${p.name}`;
             const optionalActive = p.paramStatus === 'optional' ? 'active' : '';
             const excludedActive = p.paramStatus === 'excluded' ? 'active' : '';
             toggleButtons = `
               <span class="param-toggle-btns">
                 <button class="param-toggle-btn optional ${optionalActive}"
                         data-event="${eventName}"
-                        data-param="${itemParamKey}"
+                        data-param="${p.name}"
                         data-type="item"
                         data-action="optional"
-                        title="선택 수집">선택</button>
+                        title="선택 수집 (모든 이벤트에 적용)">선택</button>
                 <button class="param-toggle-btn excluded ${excludedActive}"
                         data-event="${eventName}"
-                        data-param="${itemParamKey}"
+                        data-param="${p.name}"
                         data-type="item"
                         data-action="excluded"
-                        title="미수집 정상">정상</button>
+                        title="미수집 (모든 이벤트에 적용)">미수집</button>
               </span>
             `;
           }
@@ -1626,7 +1628,7 @@ function renderItemsPanel(itemsSchema, products, itemsResults, eventName = '') {
             if (p.paramStatus === 'optional') {
               valueDisplay = '<span class="missing-value optional-value">(선택 수집)</span>';
             } else if (p.paramStatus === 'excluded') {
-              valueDisplay = '<span class="missing-value excluded-value">(미수집 정상)</span>';
+              valueDisplay = '<span class="missing-value excluded-value">(미수집)</span>';
             } else {
               valueDisplay = '<span class="missing-value">(미수집)</span>';
             }
@@ -1833,38 +1835,167 @@ function setupEventTabHandlers() {
       e.stopPropagation();
       const eventName = btn.dataset.event;
       const paramName = btn.dataset.param;
-      const paramType = btn.dataset.type;
+      const paramType = btn.dataset.type; // 'common', 'event', or 'item'
       const action = btn.dataset.action; // 'optional' or 'excluded'
 
-      // Get current status
-      const currentStatus = currentParamSettings[eventName]?.[paramName]?.status || null;
+      // Determine storage key based on param type
+      const storageKey = paramType === 'common' ? '_common' :
+                         paramType === 'item' ? '_items' : eventName;
+
+      // Get current status from the correct scope
+      const currentStatus = currentParamSettings[storageKey]?.[paramName]?.status || null;
 
       // Toggle: if same status, remove (reset to required); otherwise set new status
       if (currentStatus === action) {
         // Remove status (reset to required)
-        await OptionalParamsStorage.removeParamStatus(eventName, paramName);
+        await OptionalParamsStorage.removeParamStatus(eventName, paramName, paramType);
         // Update local state
-        if (currentParamSettings[eventName]) {
-          delete currentParamSettings[eventName][paramName];
-          if (Object.keys(currentParamSettings[eventName]).length === 0) {
-            delete currentParamSettings[eventName];
+        if (currentParamSettings[storageKey]) {
+          delete currentParamSettings[storageKey][paramName];
+          if (Object.keys(currentParamSettings[storageKey]).length === 0) {
+            delete currentParamSettings[storageKey];
           }
         }
       } else {
         // Set new status
         await OptionalParamsStorage.setParamStatus(eventName, paramName, paramType, action);
         // Update local state
-        if (!currentParamSettings[eventName]) {
-          currentParamSettings[eventName] = {};
+        if (!currentParamSettings[storageKey]) {
+          currentParamSettings[storageKey] = {};
         }
-        currentParamSettings[eventName][paramName] = { type: paramType, status: action };
+        currentParamSettings[storageKey][paramName] = { status: action };
       }
 
-      // Re-render the detail panel to reflect changes
-      if (selectedRequest) {
-        showDetailPanel(selectedRequest);
+      // Update UI directly without re-rendering (prevents screen jump)
+      const paramRow = btn.closest('.param-row');
+      if (paramRow) {
+        const newStatus = currentStatus === action ? null : action;
+
+        // Update row class
+        paramRow.classList.remove('optional', 'excluded');
+        if (newStatus) {
+          paramRow.classList.add(newStatus);
+        }
+
+        // Update status icon
+        const statusIcon = paramRow.querySelector('.param-status');
+        if (statusIcon) {
+          statusIcon.classList.remove('optional', 'excluded', 'missing');
+          if (newStatus === 'optional') {
+            statusIcon.innerHTML = '?';
+            statusIcon.classList.add('optional');
+          } else if (newStatus === 'excluded') {
+            statusIcon.innerHTML = '-';
+            statusIcon.classList.add('excluded');
+          } else {
+            statusIcon.innerHTML = '&#10007;';
+            statusIcon.classList.add('missing');
+          }
+        }
+
+        // Update value display
+        const valueSpan = paramRow.querySelector('.param-value');
+        if (valueSpan) {
+          if (newStatus === 'optional') {
+            valueSpan.innerHTML = '<span class="missing-value optional-value">(선택 수집)</span>';
+          } else if (newStatus === 'excluded') {
+            valueSpan.innerHTML = '<span class="missing-value excluded-value">(미수집)</span>';
+          } else {
+            valueSpan.innerHTML = '<span class="missing-value">(미수집)</span>';
+          }
+        }
+
+        // Update button active states
+        const btnsContainer = paramRow.querySelector('.param-toggle-btns');
+        if (btnsContainer) {
+          btnsContainer.querySelectorAll('.param-toggle-btn').forEach(b => {
+            b.classList.remove('active');
+            if (b.dataset.action === newStatus) {
+              b.classList.add('active');
+            }
+          });
+        }
+
+        // Update tab counts
+        updateTabCounts(btn.closest('.schema-tabs-container'));
       }
     });
+  });
+}
+
+/**
+ * Update tab counts after param status change
+ */
+function updateTabCounts(container) {
+  if (!container) return;
+
+  ['common', 'event', 'items'].forEach(tabType => {
+    const panel = container.querySelector(`[data-schema-panel="${tabType}"]`);
+    const tabBtn = container.querySelector(`[data-schema-tab="${tabType}"]`);
+    if (!panel || !tabBtn) return;
+
+    let collected = 0;
+    let total = 0;
+    let hasErrors = false;
+
+    // Count params in this panel
+    panel.querySelectorAll('.param-row').forEach(row => {
+      // Skip extra params section
+      if (row.closest('.extra-params-section')) return;
+
+      const isPresent = row.classList.contains('present') ||
+                       row.querySelector('.param-status.present');
+      const isExcluded = row.classList.contains('excluded');
+      const isOptional = row.classList.contains('optional');
+
+      if (isExcluded) {
+        // Excluded doesn't count towards total
+        return;
+      }
+
+      total++;
+      if (isPresent) {
+        collected++;
+      } else if (!isOptional) {
+        hasErrors = true;
+      }
+    });
+
+    // Update count display
+    const countSpan = tabBtn.querySelector('.tab-count');
+    if (countSpan) {
+      countSpan.textContent = `${collected}/${total}`;
+      countSpan.classList.toggle('has-missing', hasErrors);
+    }
+  });
+
+  // Also update item entry counts if in items panel
+  container.querySelectorAll('.item-entry').forEach(entry => {
+    let collected = 0;
+    let total = 0;
+    let hasErrors = false;
+
+    entry.querySelectorAll('.param-row').forEach(row => {
+      const isPresent = row.classList.contains('present') ||
+                       row.querySelector('.param-status.present');
+      const isExcluded = row.classList.contains('excluded');
+      const isOptional = row.classList.contains('optional');
+
+      if (isExcluded) return;
+
+      total++;
+      if (isPresent) {
+        collected++;
+      } else if (!isOptional) {
+        hasErrors = true;
+      }
+    });
+
+    const countSpan = entry.querySelector('.item-count');
+    if (countSpan) {
+      countSpan.textContent = `${collected}/${total}`;
+      countSpan.classList.toggle('has-missing', hasErrors);
+    }
   });
 }
 
