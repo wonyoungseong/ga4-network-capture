@@ -5,15 +5,31 @@
 
 import { parseGA4Request, flattenForCSV, GA4_PARAMS, PARAM_GROUPS } from '../utils/ga4-parser.js';
 import { toCSV, downloadCSV, generateFilename } from '../utils/csv-export.js';
-import { generateExcel, downloadExcel, generateExcelFilename } from '../utils/excel-export.js';
+import { generateExcel, downloadExcel, generateExcelFilename, exportExcelWithImages, exportAsZip } from '../utils/excel-export.js';
 import { parseGTMContainer, compareWithSchema } from '../utils/gtm-parser.js';
-import { SchemaStorage, readFileAsText, parseJSONSafely } from '../utils/schema-storage.js';
+import { SchemaStorage, OptionalParamsStorage, readFileAsText, parseJSONSafely } from '../utils/schema-storage.js';
+import {
+  openDB as openScreenshotDB,
+  saveScreenshot,
+  getScreenshot,
+  getScreenshotByVisitId,
+  getAllScreenshots,
+  clearAll as clearAllScreenshots,
+  dataUrlToBlob,
+  createBlobUrl,
+  revokeBlobUrl
+} from '../utils/screenshot-storage.js';
 
 // State
 let requests = [];
 let selectedRequest = null;
 let eventTypes = new Set();
 let currentSchema = null;
+let currentParamSettings = {}; // { eventName: { paramName: { status, type } } }
+
+// Visit tracking state
+const visits = new Map(); // visitId -> { screenshotId, url, timestamp, blobUrl, hasScreenshot }
+let currentVisitId = null;
 
 // DOM Elements
 const elements = {
@@ -37,6 +53,19 @@ const elements = {
   btnClear: document.getElementById('btn-clear'),
   btnExport: document.getElementById('btn-export'),
   btnCloseDetail: document.getElementById('btn-close-detail'),
+
+  // Export dropdown elements
+  exportMenu: document.getElementById('export-menu'),
+  btnExportExcelImages: document.getElementById('btn-export-excel-images'),
+  btnExportZip: document.getElementById('btn-export-zip'),
+
+  // Screenshot modal elements
+  screenshotModal: document.getElementById('screenshot-modal'),
+  screenshotModalTitle: document.getElementById('screenshot-modal-title'),
+  screenshotModalImage: document.getElementById('screenshot-modal-image'),
+  screenshotModalUrl: document.getElementById('screenshot-modal-url'),
+  screenshotModalTime: document.getElementById('screenshot-modal-time'),
+  screenshotModalClose: document.getElementById('screenshot-modal-close'),
 
   // Schema tab elements
   btnUploadGtm: document.getElementById('btn-upload-gtm'),
@@ -63,11 +92,37 @@ async function init() {
   setupTabNavigation();
   setupSchemaListeners();
   setupPanelResizer();
+  setupExportDropdown();
+  setupScreenshotModal();
+
+  // Initialize screenshot database
+  try {
+    await openScreenshotDB();
+    console.log('[GA4 Capture] Screenshot database initialized');
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to initialize screenshot database:', error);
+  }
 
   // Load saved schema
   await loadSavedSchema();
 
+  // Load saved param settings
+  await loadParamSettings();
+
   console.log('[GA4 Capture] Panel initialized, waiting for messages from devtools.js');
+}
+
+/**
+ * Load saved param settings from storage
+ */
+async function loadParamSettings() {
+  try {
+    currentParamSettings = await OptionalParamsStorage.load();
+    console.log('[GA4 Capture] Param settings loaded:', Object.keys(currentParamSettings).length, 'events');
+  } catch (error) {
+    console.error('[GA4 Capture] Error loading param settings:', error);
+    currentParamSettings = {};
+  }
 }
 
 /**
@@ -339,6 +394,150 @@ function renderSchemaEvents(events) {
 }
 
 /**
+ * Setup export dropdown
+ */
+function setupExportDropdown() {
+  // Toggle dropdown on button click
+  elements.btnExport.addEventListener('click', (e) => {
+    e.stopPropagation();
+    elements.exportMenu.classList.toggle('visible');
+  });
+
+  // Close dropdown when clicking outside
+  document.addEventListener('click', () => {
+    elements.exportMenu.classList.remove('visible');
+  });
+
+  // Export with images
+  elements.btnExportExcelImages.addEventListener('click', async () => {
+    elements.exportMenu.classList.remove('visible');
+    await exportWithImages();
+  });
+
+  // Export as ZIP
+  elements.btnExportZip.addEventListener('click', async () => {
+    elements.exportMenu.classList.remove('visible');
+    await exportAsZipFile();
+  });
+}
+
+/**
+ * Setup screenshot modal
+ */
+function setupScreenshotModal() {
+  // Close modal on close button click
+  elements.screenshotModalClose.addEventListener('click', () => {
+    closeScreenshotModal();
+  });
+
+  // Close modal on background click
+  elements.screenshotModal.addEventListener('click', (e) => {
+    if (e.target === elements.screenshotModal) {
+      closeScreenshotModal();
+    }
+  });
+
+  // Close modal on Escape key
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && elements.screenshotModal.classList.contains('visible')) {
+      closeScreenshotModal();
+    }
+  });
+}
+
+/**
+ * Show screenshot modal
+ */
+function showScreenshotModal(visitId) {
+  const visit = visits.get(visitId);
+  if (!visit || !visit.blobUrl) return;
+
+  elements.screenshotModalImage.src = visit.blobUrl;
+  elements.screenshotModalUrl.textContent = visit.url;
+  elements.screenshotModalTime.textContent = new Date(visit.timestamp).toLocaleString();
+  elements.screenshotModalTitle.textContent = `Screenshot - ${visitId.split(':')[1]?.substring(0, 8) || 'Unknown'}`;
+  elements.screenshotModal.classList.add('visible');
+}
+
+/**
+ * Close screenshot modal
+ */
+function closeScreenshotModal() {
+  elements.screenshotModal.classList.remove('visible');
+  elements.screenshotModalImage.src = '';
+}
+
+/**
+ * Handle screenshot capture message
+ */
+async function handleScreenshotCaptured(message) {
+  const { visitId, screenshotId, url, dataUrl, timestamp, documentId, transitionType } = message;
+
+  try {
+    // Convert data URL to blob
+    const blob = dataUrlToBlob(dataUrl);
+    const blobUrl = createBlobUrl(blob);
+
+    // Save to IndexedDB
+    await saveScreenshot({
+      screenshotId,
+      visitId,
+      tabId: parseInt(visitId.split(':')[0]),
+      documentId,
+      url,
+      blob,
+      timestamp,
+      transitionType
+    });
+
+    // Update visit tracking
+    visits.set(visitId, {
+      screenshotId,
+      url,
+      timestamp,
+      blobUrl,
+      hasScreenshot: true,
+      documentId,
+      transitionType
+    });
+
+    currentVisitId = visitId;
+
+    // Update UI to show thumbnails
+    updateScreenshotThumbnails(visitId);
+
+    console.log('[GA4 Capture] Screenshot saved for visit:', visitId);
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to save screenshot:', error);
+  }
+}
+
+/**
+ * Update screenshot thumbnails for a visit
+ */
+function updateScreenshotThumbnails(visitId) {
+  const visit = visits.get(visitId);
+  if (!visit || !visit.blobUrl) return;
+
+  // Find all rows with this visitId and update their thumbnails
+  const rows = document.querySelectorAll(`[data-visit-id="${visitId}"]`);
+  rows.forEach(row => {
+    const placeholder = row.querySelector('.screenshot-placeholder');
+    if (placeholder) {
+      const img = document.createElement('img');
+      img.className = 'screenshot-thumbnail';
+      img.src = visit.blobUrl;
+      img.alt = 'Screenshot';
+      img.addEventListener('click', (e) => {
+        e.stopPropagation();
+        showScreenshotModal(visitId);
+      });
+      placeholder.replaceWith(img);
+    }
+  });
+}
+
+/**
  * Receive message from devtools.js (Omnibug style)
  * This is called by devtools.js which handles the port connection
  */
@@ -365,9 +564,29 @@ function receive_message(message) {
         break;
 
       case 'NAVIGATION':
-        // Optionally clear on navigation
-        // requests = [];
-        // renderRequests();
+        // Track new visit
+        if (message.visitId) {
+          currentVisitId = message.visitId;
+          if (!visits.has(message.visitId)) {
+            visits.set(message.visitId, {
+              screenshotId: message.screenshotId,
+              url: message.url,
+              timestamp: Date.now(),
+              blobUrl: null,
+              hasScreenshot: false,
+              documentId: message.documentId,
+              transitionType: message.transitionType
+            });
+          }
+        }
+        break;
+
+      case 'SCREENSHOT_CAPTURED':
+        handleScreenshotCaptured(message);
+        break;
+
+      case 'SCREENSHOT_ERROR':
+        console.warn('[GA4 Capture] Screenshot capture failed:', message.error);
         break;
 
       case 'ALL_REQUESTS':
@@ -404,10 +623,27 @@ window.GA4Capture = {
  */
 function setupEventListeners() {
   // Clear button
-  elements.btnClear.addEventListener('click', () => {
+  elements.btnClear.addEventListener('click', async () => {
     requests = [];
     selectedRequest = null;
     eventTypes.clear();
+
+    // Clear visits and revoke blob URLs
+    visits.forEach(visit => {
+      if (visit.blobUrl) {
+        revokeBlobUrl(visit.blobUrl);
+      }
+    });
+    visits.clear();
+    currentVisitId = null;
+
+    // Clear screenshots from IndexedDB
+    try {
+      await clearAllScreenshots();
+    } catch (error) {
+      console.error('[GA4 Capture] Failed to clear screenshots:', error);
+    }
+
     renderRequests();
     hideDetailPanel();
     updateEventFilter();
@@ -417,9 +653,6 @@ function setupEventListeners() {
       window.GA4Capture.send_message({ type: 'CLEAR' });
     }
   });
-
-  // Export button
-  elements.btnExport.addEventListener('click', exportToExcel);
 
   // Close detail panel
   elements.btnCloseDetail.addEventListener('click', hideDetailPanel);
@@ -501,6 +734,37 @@ function updateRequestError(requestId, error) {
 }
 
 /**
+ * Create visit separator row
+ */
+function createVisitSeparatorRow(visitId, url, timestamp) {
+  const row = document.createElement('tr');
+  row.className = 'visit-separator';
+  row.dataset.visitSeparator = visitId;
+
+  let displayUrl = url;
+  try {
+    const urlObj = new URL(url);
+    displayUrl = urlObj.pathname + urlObj.search;
+  } catch (e) {
+    // Keep original URL
+  }
+
+  const timeStr = new Date(timestamp).toLocaleTimeString();
+
+  row.innerHTML = `
+    <td colspan="7">
+      <div class="visit-separator-content">
+        <span class="visit-separator-icon">&#128196;</span>
+        <span class="visit-separator-time">${timeStr}</span>
+        <span class="visit-separator-url" title="${url}">${displayUrl}</span>
+      </div>
+    </td>
+  `;
+
+  return row;
+}
+
+/**
  * Render all requests
  */
 function renderRequests() {
@@ -508,12 +772,28 @@ function renderRequests() {
 
   const filteredRequests = requests.filter(shouldShowRequest);
 
+  let lastVisitId = null;
+
   filteredRequests.forEach((request, index) => {
     if (!request.parsed) {
       request.parsed = parseGA4Request(request.url, request.postData);
       request.parsed.events.forEach(e => {
         if (e.name) eventTypes.add(e.name);
       });
+    }
+
+    // Add visit separator if visitId changed
+    if (request.visitId && request.visitId !== lastVisitId) {
+      const visit = visits.get(request.visitId);
+      if (visit || request.visitUrl) {
+        const separatorRow = createVisitSeparatorRow(
+          request.visitId,
+          visit?.url || request.visitUrl,
+          visit?.timestamp || Date.parse(request.timestamp)
+        );
+        elements.requestList.appendChild(separatorRow);
+      }
+      lastVisitId = request.visitId;
     }
 
     const row = createRequestRow(request, index);
@@ -602,6 +882,11 @@ function createRequestRow(request, index) {
   row.dataset.requestId = request.id;
   row.dataset.index = index;
 
+  // Add visit ID for screenshot updates
+  if (request.visitId) {
+    row.dataset.visitId = request.visitId;
+  }
+
   const parsed = request.parsed;
   const eventNames = parsed.events.map(e => e.name).filter(Boolean).join(', ') || parsed.requestType;
   const time = new Date(request.timestamp).toLocaleTimeString();
@@ -637,7 +922,19 @@ function createRequestRow(request, index) {
     }
   }
 
+  // Screenshot thumbnail
+  let screenshotHTML = '<td class="col-screenshot"><span class="screenshot-placeholder">-</span></td>';
+  if (request.visitId) {
+    const visit = visits.get(request.visitId);
+    if (visit && visit.blobUrl) {
+      screenshotHTML = `<td class="col-screenshot"><img class="screenshot-thumbnail" src="${visit.blobUrl}" alt="Screenshot" data-visit-id="${request.visitId}"></td>`;
+    } else {
+      screenshotHTML = `<td class="col-screenshot"><span class="screenshot-placeholder" data-visit-id="${request.visitId}">...</span></td>`;
+    }
+  }
+
   row.innerHTML = `
+    ${screenshotHTML}
     <td class="col-status">
       <span class="status-badge status-${statusClass}" title="${request.error || ''}">${statusText}</span>
     </td>
@@ -651,6 +948,15 @@ function createRequestRow(request, index) {
     <td class="col-measurement">${parsed.measurementId}</td>
     <td class="col-page" title="${pageUrl}">${pagePath}</td>
   `;
+
+  // Add click handler for screenshot thumbnail
+  const thumbnail = row.querySelector('.screenshot-thumbnail');
+  if (thumbnail) {
+    thumbnail.addEventListener('click', (e) => {
+      e.stopPropagation();
+      showScreenshotModal(request.visitId);
+    });
+  }
 
   row.addEventListener('click', () => selectRequest(request, row));
 
@@ -722,26 +1028,18 @@ function showDetailPanel(request) {
         html += `<div class="event-tab-title">${eventName}</div>`;
       }
 
-      // Event parameters
-      const params = Object.entries(event.params || {});
-      if (params.length > 0) {
-        params.forEach(([key, data]) => {
-          html += `
-            <div class="detail-row">
-              <div class="detail-key">${key}</div>
-              <div class="detail-value">${data.value} <span class="type-badge">${data.type}</span></div>
-            </div>`;
-        });
-      } else {
-        html += `<div class="detail-row"><div class="detail-value" style="color: #6d6d6d;">No parameters</div></div>`;
-      }
-
-      // Schema comparison for this event
+      // Schema-based tabbed view (if schema exists)
       if (currentSchema) {
         const schemaMatch = getSchemaMatchInfo(eventName);
         if (schemaMatch.matched) {
-          html += renderSchemaComparisonHTML(event, schemaMatch.schema, parsed.products, parsed.common);
+          html += renderSchemaTabsHTML(event, schemaMatch.schema, parsed.products, parsed.common);
+        } else {
+          // No schema match - show raw parameters
+          html += renderRawParamsHTML(event);
         }
+      } else {
+        // No schema loaded - show raw parameters
+        html += renderRawParamsHTML(event);
       }
 
       html += `</div>`;
@@ -866,151 +1164,486 @@ function findActualParamValue(schemaParamName, eventParams, commonParams) {
 }
 
 /**
- * Render schema comparison HTML for an event
+ * Render raw parameters when no schema is available
+ */
+function renderRawParamsHTML(event) {
+  const params = Object.entries(event.params || {});
+  let html = '';
+
+  if (params.length > 0) {
+    params.forEach(([key, data]) => {
+      html += `
+        <div class="detail-row">
+          <div class="detail-key">${key}</div>
+          <div class="detail-value">${data.value} <span class="type-badge">${data.type}</span></div>
+        </div>`;
+    });
+  } else {
+    html += `<div class="detail-row"><div class="detail-value" style="color: #6d6d6d;">No parameters</div></div>`;
+  }
+
+  return html;
+}
+
+/**
+ * Render schema-based tabbed view for an event
+ * Tabs: Common Parameters | Event Parameters | Items
  * @param {Object} event - Captured event data
  * @param {Object} eventSchema - Schema for this event
  * @param {Object} products - Products data from parsed request (pr[n] data)
  * @param {Object} ga4Common - Common GA4 parameters from parsed.common
  */
-function renderSchemaComparisonHTML(event, eventSchema, products = {}, ga4Common = {}) {
+function renderSchemaTabsHTML(event, eventSchema, products = {}, ga4Common = {}) {
+  const eventName = event.name || eventSchema.eventName;
   const actualParams = event.params || {};
+  const uniqueId = `schema-tabs-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
-  // Separate user properties from regular parameters
+  // Get param settings for this event
+  const paramSettings = currentParamSettings[eventName] || {};
+
+  // 1. Common Parameters (from schema.commonParameters)
+  const commonParams = (currentSchema.commonParameters || []).filter(p =>
+    !p.isUserProperty && p.name !== 'items' && p.name !== 'ecommerce'
+  );
+  const commonParamNames = new Set(commonParams.map(p => p.name));
+  const commonResults = analyzeParams(commonParams, actualParams, ga4Common, new Set(), paramSettings);
+
+  // 2. Event Parameters (from eventSchema.parameters, excluding items/ecommerce)
   const eventParams = (eventSchema.parameters || []).filter(p =>
     p.name !== 'items' && p.name !== 'ecommerce' && !p.isUserProperty
   );
-  const userPropertyParams = (eventSchema.parameters || []).filter(p => p.isUserProperty);
+  const eventResults = analyzeParams(eventParams, actualParams, ga4Common, commonParamNames, paramSettings);
 
-  // Combine event parameters with common parameters (exclude user_scope variables)
-  const commonParams = (currentSchema.commonParameters || []).filter(p =>
-    !p.name.startsWith('user_') && !isUserScopeParam(p.name)
-  );
-  const userScopeCommonParams = (currentSchema.commonParameters || []).filter(p =>
-    p.name.startsWith('user_') || isUserScopeParam(p.name)
-  );
+  // 3. Items (from eventSchema.itemsSchema)
+  const itemsSchema = eventSchema.itemsSchema || [];
+  const itemsResults = analyzeItems(itemsSchema, products, paramSettings);
 
-  const expectedParams = [...eventParams, ...commonParams];
-
-  const present = [];
-  const missing = [];
-  const extra = [];
-  const userScopePresent = [];
-  const userScopeMissing = [];
-
-  // Check expected params (regular)
-  expectedParams.forEach(ep => {
-    const found = findActualParamValue(ep.name, actualParams, ga4Common);
-    if (found) {
-      present.push({ name: ep.name, value: found.value, expected: ep.value, source: found.source });
-    } else {
-      missing.push({ name: ep.name, expected: ep.value });
-    }
-  });
-
-  // Check user scope params (common + user properties from tag)
-  const allUserScopeParams = [...userScopeCommonParams, ...userPropertyParams];
-  allUserScopeParams.forEach(ep => {
-    const paramName = ep.isUserProperty ? ep.name.replace('user_property:', '') : ep.name;
-    const found = findActualParamValue(paramName, actualParams, ga4Common);
-    if (found) {
-      userScopePresent.push({ name: paramName, value: found.value, expected: ep.value, source: found.source });
-    } else {
-      userScopeMissing.push({ name: paramName, expected: ep.value });
-    }
-  });
-
-  // Check extra params (exclude common parameters from "not in schema")
-  const allExpectedNames = new Set([
-    ...expectedParams.map(ep => ep.name),
-    ...allUserScopeParams.map(ep => ep.isUserProperty ? ep.name.replace('user_property:', '') : ep.name),
-    ...allUserScopeParams.map(ep => ep.name)
-  ]);
-  Object.keys(actualParams).forEach(key => {
-    if (!allExpectedNames.has(key)) {
-      const val = actualParams[key];
-      extra.push({ name: key, value: val.value || val });
-    }
-  });
+  // Calculate adjusted counts (excluding excluded params from total, optional from error count)
+  const commonAdjusted = getAdjustedCounts(commonResults);
+  const eventAdjusted = getAdjustedCounts(eventResults);
+  const itemsAdjusted = getAdjustedItemsCounts(itemsResults);
 
   let html = `
-    <div class="schema-comparison">
-      <div class="schema-comparison-title">Schema Match: ${eventSchema.tagName}</div>`;
+    <div class="schema-tabs-container" data-tabs-id="${uniqueId}" data-event-name="${eventName}">
+      <div class="schema-tabs-title">Schema: ${eventSchema.tagName}</div>
+      <div class="schema-tabs-header">
+        <button class="schema-tab-btn active" data-schema-tab="common" data-tabs-id="${uniqueId}">
+          공통변수 <span class="tab-count ${commonAdjusted.hasErrors ? 'has-missing' : ''}">${commonAdjusted.collected}/${commonAdjusted.total}</span>
+        </button>
+        <button class="schema-tab-btn" data-schema-tab="event" data-tabs-id="${uniqueId}">
+          이벤트변수 <span class="tab-count ${eventAdjusted.hasErrors ? 'has-missing' : ''}">${eventAdjusted.collected}/${eventAdjusted.total}</span>
+        </button>
+        <button class="schema-tab-btn" data-schema-tab="items" data-tabs-id="${uniqueId}">
+          아이템변수 <span class="tab-count ${itemsAdjusted.hasErrors ? 'has-missing' : ''}">${itemsAdjusted.collected}/${itemsAdjusted.total}</span>
+        </button>
+      </div>
 
-  // Present parameters
-  if (present.length > 0) {
-    html += `<div class="param-section-label">Parameters (${present.length}/${expectedParams.length})</div>`;
-    present.forEach(p => {
-      html += `
-        <div class="param-row">
-          <span class="param-status present">&#10003;</span>
-          <span class="param-name">${p.name}</span>
-          <span class="param-value">${p.value}</span>
-        </div>`;
-    });
+      <!-- Common Parameters Panel -->
+      <div class="schema-tab-panel active" data-schema-panel="common" data-tabs-id="${uniqueId}">
+        ${renderParamsList(commonResults.params, eventName, 'common')}
+      </div>
+
+      <!-- Event Parameters Panel -->
+      <div class="schema-tab-panel" data-schema-panel="event" data-tabs-id="${uniqueId}">
+        ${renderParamsList(eventResults.params, eventName, 'event')}
+        ${eventResults.extra.length > 0 ? renderExtraParams(eventResults.extra) : ''}
+      </div>
+
+      <!-- Items Panel -->
+      <div class="schema-tab-panel" data-schema-panel="items" data-tabs-id="${uniqueId}">
+        ${renderItemsPanel(itemsSchema, products, itemsResults, eventName)}
+      </div>
+    </div>`;
+
+  return html;
+}
+
+/**
+ * Get adjusted counts for display (excluding excluded params from total)
+ * @param {Object} results - Analysis results from analyzeParams
+ * @returns {Object} - { collected, total, hasErrors }
+ */
+function getAdjustedCounts(results) {
+  let collected = 0;
+  let total = 0;
+  let errors = 0;
+
+  results.params.forEach(p => {
+    if (p.paramStatus === 'excluded') {
+      // Excluded params don't count towards total
+      return;
+    }
+    total++;
+    if (p.status === 'present') {
+      collected++;
+    } else if (p.paramStatus !== 'optional') {
+      // Missing and NOT optional = error
+      errors++;
+    }
+  });
+
+  return { collected, total, hasErrors: errors > 0 };
+}
+
+/**
+ * Get adjusted counts for items
+ */
+function getAdjustedItemsCounts(itemsResults) {
+  if (!itemsResults.products || itemsResults.products.length === 0) {
+    return { collected: 0, total: itemsResults.schema?.length || 0, hasErrors: itemsResults.schema?.length > 0 };
   }
 
-  // Missing parameters
-  if (missing.length > 0) {
-    html += `<div class="param-section-label" style="color: #f48771;">Missing Parameters (${missing.length})</div>`;
-    missing.forEach(p => {
-      html += `
-        <div class="param-row">
-          <span class="param-status missing">&#10007;</span>
-          <span class="param-name">${p.name}</span>
-          <span class="param-expected">(missing)</span>
-        </div>`;
+  let collected = 0;
+  let total = 0;
+  let errors = 0;
+
+  itemsResults.products.forEach(product => {
+    product.props.forEach(p => {
+      if (p.paramStatus === 'excluded') {
+        return;
+      }
+      total++;
+      if (p.status === 'present') {
+        collected++;
+      } else if (p.paramStatus !== 'optional') {
+        errors++;
+      }
     });
-  }
+  });
 
-  // User Scope parameters (optional - only sent on first hit)
-  if (allUserScopeParams.length > 0) {
-    const userScopeLabel = userScopePresent.length > 0
-      ? `User Scope (${userScopePresent.length}/${allUserScopeParams.length} - optional)`
-      : `User Scope (optional - not in this hit)`;
-    html += `<div class="param-section-label" style="color: #9cdcfe;">${userScopeLabel}</div>`;
+  return { collected, total, hasErrors: errors > 0 };
+}
 
-    userScopePresent.forEach(p => {
-      html += `
-        <div class="param-row">
-          <span class="param-status present">&#10003;</span>
-          <span class="param-name">${p.name}</span>
-          <span class="param-value">${p.value}</span>
-        </div>`;
-    });
+/**
+ * Analyze parameters against schema
+ * @param {Array} schemaParams - Schema parameters to check
+ * @param {Object} actualParams - Actual event parameters
+ * @param {Object} ga4Common - GA4 common parameters
+ * @param {Set} excludeFromExtra - Parameter names to exclude from "extra" list (e.g., common params)
+ * @param {Object} paramSettings - Saved param settings for this event { paramName: { status } }
+ */
+function analyzeParams(schemaParams, actualParams, ga4Common, excludeFromExtra = new Set(), paramSettings = {}) {
+  const params = [];
+  let collected = 0;
+  const extra = [];
 
-    // Only show missing user scope if some are present (indicates partial data)
-    if (userScopePresent.length > 0 && userScopeMissing.length > 0) {
-      userScopeMissing.forEach(p => {
-        html += `
-          <div class="param-row">
-            <span class="param-status" style="color: #6d6d6d;">-</span>
-            <span class="param-name" style="color: #6d6d6d;">${p.name}</span>
-            <span class="param-expected" style="color: #6d6d6d;">(not in this hit)</span>
-          </div>`;
+  schemaParams.forEach(sp => {
+    const found = findActualParamValue(sp.name, actualParams, ga4Common);
+    const savedStatus = paramSettings[sp.name]?.status || null; // 'optional', 'excluded', or null
+
+    if (found && found.value !== null && found.value !== undefined && found.value !== '') {
+      params.push({
+        name: sp.name,
+        value: found.value,
+        expected: sp.value,
+        status: 'present',
+        paramStatus: savedStatus // Keep status even if present for display purposes
+      });
+      collected++;
+    } else {
+      params.push({
+        name: sp.name,
+        value: '',
+        expected: sp.value,
+        status: 'missing',
+        paramStatus: savedStatus // 'optional' or 'excluded' or null (required)
       });
     }
+  });
+
+  // Find extra params not in schema (also exclude common params if provided)
+  const schemaNames = new Set(schemaParams.map(p => p.name));
+  Object.keys(actualParams).forEach(key => {
+    if (!schemaNames.has(key) && !excludeFromExtra.has(key)) {
+      const val = actualParams[key];
+      extra.push({ name: key, value: val.value !== undefined ? val.value : val });
+    }
+  });
+
+  return { params, collected, total: schemaParams.length, extra };
+}
+
+/**
+ * Analyze items against schema
+ * @param {Array} itemsSchema - Expected item properties from schema
+ * @param {Object} products - Products data from parsed request
+ * @param {Object} paramSettings - Saved param settings for this event
+ */
+function analyzeItems(itemsSchema, products, paramSettings = {}) {
+  const productEntries = Object.entries(products);
+  let collected = 0;
+  let total = 0;
+
+  if (itemsSchema.length === 0) {
+    return { collected: 0, total: 0, products: [], schema: [] };
   }
 
-  // Extra parameters
-  if (extra.length > 0) {
-    html += `<div class="param-section-label" style="color: #dcdcaa;">Extra Parameters (${extra.length})</div>`;
-    extra.forEach(p => {
-      html += `
-        <div class="param-row">
+  const analyzedProducts = productEntries.map(([idx, product]) => {
+    const props = [];
+    let productCollected = 0;
+
+    itemsSchema.forEach(schemaProp => {
+      const prFieldName = ITEMS_TO_PR_MAP[schemaProp];
+      let found = false;
+      let foundValue = null;
+
+      if (prFieldName && product[prFieldName] !== undefined) {
+        found = true;
+        foundValue = product[prFieldName];
+      }
+      if (!found && product[schemaProp] !== undefined) {
+        found = true;
+        foundValue = product[schemaProp];
+      }
+
+      // Get saved status for this item property (stored as "item:propName" or just "propName")
+      const itemParamKey = `item:${schemaProp}`;
+      const savedStatus = paramSettings[itemParamKey]?.status || paramSettings[schemaProp]?.status || null;
+
+      if (found && foundValue !== null && foundValue !== undefined && foundValue !== '') {
+        props.push({ name: schemaProp, value: foundValue, status: 'present', paramStatus: savedStatus });
+        productCollected++;
+      } else {
+        props.push({ name: schemaProp, value: '', status: 'missing', paramStatus: savedStatus });
+      }
+    });
+
+    collected += productCollected;
+    total += itemsSchema.length;
+
+    return { idx, props, collected: productCollected, total: itemsSchema.length };
+  });
+
+  // If no products captured but schema expects items
+  if (productEntries.length === 0 && itemsSchema.length > 0) {
+    total = itemsSchema.length;
+  }
+
+  return { collected, total, products: analyzedProducts, schema: itemsSchema };
+}
+
+/**
+ * Render parameters list
+ * @param {Array} params - Analyzed parameters
+ * @param {string} eventName - Event name for toggle functionality
+ * @param {string} paramType - Parameter type: 'common', 'event', or 'item'
+ */
+function renderParamsList(params, eventName = '', paramType = 'event') {
+  if (params.length === 0) {
+    return '<div class="param-row"><span class="param-name" style="color: #6d6d6d;">No parameters defined in schema</span></div>';
+  }
+
+  return params.map(p => {
+    // Determine row class based on status and paramStatus
+    let rowClass = p.status;
+    if (p.status === 'missing') {
+      if (p.paramStatus === 'optional') {
+        rowClass = 'missing optional';
+      } else if (p.paramStatus === 'excluded') {
+        rowClass = 'missing excluded';
+      }
+    }
+
+    // Determine status icon
+    let statusIcon = '&#10003;'; // checkmark for present
+    let statusClass = p.status;
+    if (p.status === 'missing') {
+      if (p.paramStatus === 'optional') {
+        statusIcon = '?'; // question mark for optional
+        statusClass = 'optional';
+      } else if (p.paramStatus === 'excluded') {
+        statusIcon = '-'; // dash for excluded
+        statusClass = 'excluded';
+      } else {
+        statusIcon = '&#10007;'; // X for required but missing
+        statusClass = 'missing';
+      }
+    }
+
+    // Toggle buttons (only show for missing params)
+    let toggleButtons = '';
+    if (p.status === 'missing' && eventName) {
+      const optionalActive = p.paramStatus === 'optional' ? 'active' : '';
+      const excludedActive = p.paramStatus === 'excluded' ? 'active' : '';
+      toggleButtons = `
+        <span class="param-toggle-btns">
+          <button class="param-toggle-btn optional ${optionalActive}"
+                  data-event="${eventName}"
+                  data-param="${p.name}"
+                  data-type="${paramType}"
+                  data-action="optional"
+                  title="선택 수집 (있어도 되고 없어도 됨)">선택</button>
+          <button class="param-toggle-btn excluded ${excludedActive}"
+                  data-event="${eventName}"
+                  data-param="${p.name}"
+                  data-type="${paramType}"
+                  data-action="excluded"
+                  title="미수집 정상 (수집하지 않는게 맞음)">정상</button>
+        </span>
+      `;
+    }
+
+    // Value display
+    let valueDisplay = p.value;
+    if (p.status === 'missing') {
+      if (p.paramStatus === 'optional') {
+        valueDisplay = '<span class="missing-value optional-value">(선택 수집)</span>';
+      } else if (p.paramStatus === 'excluded') {
+        valueDisplay = '<span class="missing-value excluded-value">(미수집 정상)</span>';
+      } else {
+        valueDisplay = '<span class="missing-value">(미수집)</span>';
+      }
+    }
+
+    return `
+      <div class="param-row ${rowClass}">
+        <span class="param-status ${statusClass}">${statusIcon}</span>
+        <span class="param-name">${p.name}</span>
+        <span class="param-value">${valueDisplay}</span>
+        ${toggleButtons}
+      </div>
+    `;
+  }).join('');
+}
+
+/**
+ * Render extra parameters (not in schema)
+ */
+function renderExtraParams(extra) {
+  return `
+    <div class="extra-params-section">
+      <div class="param-section-label" style="color: #dcdcaa; margin-top: 12px;">스키마 외 추가 파라미터 (${extra.length})</div>
+      ${extra.map(p => `
+        <div class="param-row extra">
           <span class="param-status extra">?</span>
           <span class="param-name">${p.name}</span>
           <span class="param-value">${p.value}</span>
-        </div>`;
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+/**
+ * Render items panel
+ * @param {Array} itemsSchema - Expected item properties from schema
+ * @param {Object} products - Products data
+ * @param {Object} itemsResults - Analysis results
+ * @param {string} eventName - Event name for toggle functionality
+ */
+function renderItemsPanel(itemsSchema, products, itemsResults, eventName = '') {
+  if (itemsSchema.length === 0) {
+    return '<div class="param-row"><span class="param-name" style="color: #6d6d6d;">No items defined in schema</span></div>';
+  }
+
+  const productEntries = Object.entries(products);
+
+  if (productEntries.length === 0) {
+    return `
+      <div class="items-empty-state">
+        <div class="param-row missing">
+          <span class="param-status missing">&#10007;</span>
+          <span class="param-name">아이템 미수집</span>
+        </div>
+        <div class="expected-items-schema">
+          <div class="param-section-label">수집 예정 속성:</div>
+          ${itemsSchema.map(prop => `<span class="items-prop-tag">${prop}</span>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  return itemsResults.products.map(product => {
+    // Calculate adjusted counts for this product
+    let adjustedCollected = 0;
+    let adjustedTotal = 0;
+    let hasErrors = false;
+
+    product.props.forEach(p => {
+      if (p.paramStatus === 'excluded') return;
+      adjustedTotal++;
+      if (p.status === 'present') {
+        adjustedCollected++;
+      } else if (p.paramStatus !== 'optional') {
+        hasErrors = true;
+      }
     });
-  }
 
-  // Items comparison (if schema has itemsSchema)
-  if (eventSchema.itemsSchema && eventSchema.itemsSchema.length > 0) {
-    html += renderItemsComparisonHTML(eventSchema.itemsSchema, products);
-  }
+    return `
+      <div class="item-entry">
+        <div class="item-entry-header">
+          Product ${product.idx}
+          <span class="item-count ${hasErrors ? 'has-missing' : ''}">${adjustedCollected}/${adjustedTotal}</span>
+        </div>
+        ${product.props.map(p => {
+          // Determine row class and status
+          let rowClass = p.status;
+          let statusIcon = '&#10003;';
+          let statusClass = p.status;
 
-  html += '</div>';
-  return html;
+          if (p.status === 'missing') {
+            if (p.paramStatus === 'optional') {
+              rowClass = 'missing optional';
+              statusIcon = '?';
+              statusClass = 'optional';
+            } else if (p.paramStatus === 'excluded') {
+              rowClass = 'missing excluded';
+              statusIcon = '-';
+              statusClass = 'excluded';
+            } else {
+              statusIcon = '&#10007;';
+              statusClass = 'missing';
+            }
+          }
+
+          // Toggle buttons for missing items
+          let toggleButtons = '';
+          if (p.status === 'missing' && eventName) {
+            const itemParamKey = `item:${p.name}`;
+            const optionalActive = p.paramStatus === 'optional' ? 'active' : '';
+            const excludedActive = p.paramStatus === 'excluded' ? 'active' : '';
+            toggleButtons = `
+              <span class="param-toggle-btns">
+                <button class="param-toggle-btn optional ${optionalActive}"
+                        data-event="${eventName}"
+                        data-param="${itemParamKey}"
+                        data-type="item"
+                        data-action="optional"
+                        title="선택 수집">선택</button>
+                <button class="param-toggle-btn excluded ${excludedActive}"
+                        data-event="${eventName}"
+                        data-param="${itemParamKey}"
+                        data-type="item"
+                        data-action="excluded"
+                        title="미수집 정상">정상</button>
+              </span>
+            `;
+          }
+
+          // Value display
+          let valueDisplay = p.value;
+          if (p.status === 'missing') {
+            if (p.paramStatus === 'optional') {
+              valueDisplay = '<span class="missing-value optional-value">(선택 수집)</span>';
+            } else if (p.paramStatus === 'excluded') {
+              valueDisplay = '<span class="missing-value excluded-value">(미수집 정상)</span>';
+            } else {
+              valueDisplay = '<span class="missing-value">(미수집)</span>';
+            }
+          }
+
+          return `
+            <div class="param-row ${rowClass}">
+              <span class="param-status ${statusClass}">${statusIcon}</span>
+              <span class="param-name">${p.name}</span>
+              <span class="param-value">${valueDisplay}</span>
+              ${toggleButtons}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }).join('');
 }
 
 /**
@@ -1027,16 +1660,17 @@ function isUserScopeParam(name) {
 
 /**
  * Map between items schema property names and pr[n] field names
+ * These match the field names from parseCompressedProduct in ga4-parser.js
  */
 const ITEMS_TO_PR_MAP = {
   'item_id': 'ID',
   'item_name': 'Name',
   'item_brand': 'Brand',
   'item_category': 'Category',
-  'item_category2': 'Category',  // Same field, different levels
-  'item_category3': 'Category',
-  'item_category4': 'Category',
-  'item_category5': 'Category',
+  'item_category2': 'Category2',
+  'item_category3': 'Category3',
+  'item_category4': 'Category4',
+  'item_category5': 'Category5',
   'item_variant': 'Variant',
   'price': 'Price',
   'quantity': 'Quantity',
@@ -1080,23 +1714,30 @@ function renderItemsComparisonHTML(itemsSchema, products) {
         let foundValue = null;
 
         if (prFieldName) {
-          // Look for "Product N FieldName" in product data
-          const fullFieldName = `Product ${idx} ${prFieldName}`;
-          if (product[fullFieldName] !== undefined) {
+          // Look for simple field name in product data (e.g., 'Category', 'Name')
+          if (product[prFieldName] !== undefined) {
             found = true;
-            foundValue = product[fullFieldName];
+            foundValue = product[prFieldName];
           }
         }
 
         // Also check for custom properties (not in standard mapping)
         if (!found) {
-          // Check if there's a matching field in product
-          Object.keys(product).forEach(key => {
-            if (key.toLowerCase().includes(schemaProp.toLowerCase().replace('item_', ''))) {
-              found = true;
-              foundValue = product[key];
-            }
-          });
+          // Check direct schema property name
+          if (product[schemaProp] !== undefined) {
+            found = true;
+            foundValue = product[schemaProp];
+          }
+          // Check if there's a matching field in product (fuzzy match)
+          if (!found) {
+            const searchKey = schemaProp.toLowerCase().replace('item_', '');
+            Object.keys(product).forEach(key => {
+              if (key.toLowerCase() === searchKey || key.toLowerCase().includes(searchKey)) {
+                found = true;
+                foundValue = product[key];
+              }
+            });
+          }
         }
 
         if (found) {
@@ -1138,6 +1779,7 @@ function renderItemsComparisonHTML(itemsSchema, products) {
  * Setup event tab click handlers
  */
 function setupEventTabHandlers() {
+  // Event tabs (for multiple events in one request)
   const tabButtons = elements.detailContent.querySelectorAll('.event-tab-btn');
   tabButtons.forEach(btn => {
     btn.addEventListener('click', (e) => {
@@ -1153,6 +1795,74 @@ function setupEventTabHandlers() {
       const activePanel = elements.detailContent.querySelector(`[data-event-panel="${tabIndex}"]`);
       if (activePanel) {
         activePanel.classList.add('active');
+      }
+    });
+  });
+
+  // Schema tabs (Common / Event / Items within each event)
+  const schemaTabButtons = elements.detailContent.querySelectorAll('.schema-tab-btn');
+  schemaTabButtons.forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const tabType = btn.dataset.schemaTab;
+      const tabsId = btn.dataset.tabsId;
+
+      // Find the container for this tab group
+      const container = elements.detailContent.querySelector(`[data-tabs-id="${tabsId}"].schema-tabs-container`);
+      if (!container) return;
+
+      // Update active tab button within this container
+      const buttons = container.querySelectorAll('.schema-tab-btn');
+      buttons.forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+
+      // Update active panel within this container
+      const panels = container.querySelectorAll('.schema-tab-panel');
+      panels.forEach(p => p.classList.remove('active'));
+      const activePanel = container.querySelector(`[data-schema-panel="${tabType}"]`);
+      if (activePanel) {
+        activePanel.classList.add('active');
+      }
+    });
+  });
+
+  // Param toggle buttons (Optional / Excluded)
+  const toggleButtons = elements.detailContent.querySelectorAll('.param-toggle-btn');
+  toggleButtons.forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const eventName = btn.dataset.event;
+      const paramName = btn.dataset.param;
+      const paramType = btn.dataset.type;
+      const action = btn.dataset.action; // 'optional' or 'excluded'
+
+      // Get current status
+      const currentStatus = currentParamSettings[eventName]?.[paramName]?.status || null;
+
+      // Toggle: if same status, remove (reset to required); otherwise set new status
+      if (currentStatus === action) {
+        // Remove status (reset to required)
+        await OptionalParamsStorage.removeParamStatus(eventName, paramName);
+        // Update local state
+        if (currentParamSettings[eventName]) {
+          delete currentParamSettings[eventName][paramName];
+          if (Object.keys(currentParamSettings[eventName]).length === 0) {
+            delete currentParamSettings[eventName];
+          }
+        }
+      } else {
+        // Set new status
+        await OptionalParamsStorage.setParamStatus(eventName, paramName, paramType, action);
+        // Update local state
+        if (!currentParamSettings[eventName]) {
+          currentParamSettings[eventName] = {};
+        }
+        currentParamSettings[eventName][paramName] = { type: paramType, status: action };
+      }
+
+      // Re-render the detail panel to reflect changes
+      if (selectedRequest) {
+        showDetailPanel(selectedRequest);
       }
     });
   });
@@ -1202,7 +1912,7 @@ function updateUI() {
 }
 
 /**
- * Export to Excel with event-based sheets
+ * Export to Excel with event-based sheets (legacy function)
  */
 function exportToExcel() {
   if (!requests.length) {
@@ -1225,6 +1935,66 @@ function exportToExcel() {
   } catch (error) {
     console.error('[GA4 Capture] Excel export error:', error);
     alert('Error exporting to Excel: ' + error.message);
+  }
+}
+
+/**
+ * Export to Excel with embedded images
+ */
+async function exportWithImages() {
+  if (!requests.length) {
+    alert('No requests to export');
+    return;
+  }
+
+  // Ensure all requests are parsed
+  requests.forEach(request => {
+    if (!request.parsed) {
+      request.parsed = parseGA4Request(request.url, request.postData);
+    }
+  });
+
+  try {
+    // Get all screenshots from IndexedDB
+    const screenshots = await getAllScreenshots();
+    const screenshotMap = new Map();
+    screenshots.forEach(s => screenshotMap.set(s.visitId, s));
+
+    // Export with images
+    await exportExcelWithImages(requests, visits, screenshotMap, currentSchema);
+  } catch (error) {
+    console.error('[GA4 Capture] Excel export with images error:', error);
+    alert('Error exporting to Excel: ' + error.message);
+  }
+}
+
+/**
+ * Export as ZIP (Excel + Screenshots folder)
+ */
+async function exportAsZipFile() {
+  if (!requests.length) {
+    alert('No requests to export');
+    return;
+  }
+
+  // Ensure all requests are parsed
+  requests.forEach(request => {
+    if (!request.parsed) {
+      request.parsed = parseGA4Request(request.url, request.postData);
+    }
+  });
+
+  try {
+    // Get all screenshots from IndexedDB
+    const screenshots = await getAllScreenshots();
+    const screenshotMap = new Map();
+    screenshots.forEach(s => screenshotMap.set(s.visitId, s));
+
+    // Export as ZIP
+    await exportAsZip(requests, visits, screenshotMap, currentSchema);
+  } catch (error) {
+    console.error('[GA4 Capture] ZIP export error:', error);
+    alert('Error exporting to ZIP: ' + error.message);
   }
 }
 

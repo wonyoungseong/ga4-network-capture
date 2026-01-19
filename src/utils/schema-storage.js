@@ -4,6 +4,7 @@
  */
 
 const STORAGE_KEY = 'gtm_schema';
+const OPTIONAL_PARAMS_KEY = 'optional_params';
 
 /**
  * Check if extension context is valid
@@ -175,6 +176,178 @@ export const SchemaStorage = {
     }
 
     return schema.events.map(e => e.eventName).filter(Boolean);
+  }
+};
+
+/**
+ * Parameter Settings Storage API
+ * Stores parameter collection settings per event
+ *
+ * Status types:
+ * - "optional": Parameter may or may not be collected (선택 수집)
+ * - "excluded": Parameter should NOT be collected (미수집 정상)
+ *
+ * Structure: {
+ *   "eventName": {
+ *     "paramName": {
+ *       type: "common"|"event"|"item",
+ *       status: "optional"|"excluded",
+ *       setAt: "ISO date"
+ *     }
+ *   }
+ * }
+ */
+export const OptionalParamsStorage = {
+  /**
+   * Load all param settings
+   * @returns {Promise<Object>} Param settings map
+   */
+  async load() {
+    if (!isContextValid()) {
+      return {};
+    }
+
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.get([OPTIONAL_PARAMS_KEY], (result) => {
+          if (chrome.runtime.lastError) {
+            console.warn('[OptionalParamsStorage] Load error:', chrome.runtime.lastError.message);
+            resolve({});
+          } else {
+            resolve(result[OPTIONAL_PARAMS_KEY] || {});
+          }
+        });
+      } catch (e) {
+        console.warn('[OptionalParamsStorage] Load error:', e.message);
+        resolve({});
+      }
+    });
+  },
+
+  /**
+   * Save all param settings
+   * @param {Object} paramSettings - Param settings map
+   * @returns {Promise<void>}
+   */
+  async save(paramSettings) {
+    if (!isContextValid()) {
+      return;
+    }
+
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.set({ [OPTIONAL_PARAMS_KEY]: paramSettings }, () => {
+          if (chrome.runtime.lastError) {
+            console.warn('[OptionalParamsStorage] Save error:', chrome.runtime.lastError.message);
+          }
+          resolve();
+        });
+      } catch (e) {
+        console.warn('[OptionalParamsStorage] Save error:', e.message);
+        resolve();
+      }
+    });
+  },
+
+  /**
+   * Set a parameter status for an event
+   * @param {string} eventName - Event name
+   * @param {string} paramName - Parameter name
+   * @param {string} paramType - Parameter type: "common", "event", or "item"
+   * @param {string} status - Status: "optional" or "excluded"
+   * @returns {Promise<void>}
+   */
+  async setParamStatus(eventName, paramName, paramType = 'event', status = 'optional') {
+    const paramSettings = await this.load();
+    if (!paramSettings[eventName]) {
+      paramSettings[eventName] = {};
+    }
+    paramSettings[eventName][paramName] = {
+      type: paramType,
+      status: status,
+      setAt: new Date().toISOString()
+    };
+    await this.save(paramSettings);
+  },
+
+  /**
+   * Remove setting for a parameter (reset to required)
+   * @param {string} eventName - Event name
+   * @param {string} paramName - Parameter name
+   * @returns {Promise<void>}
+   */
+  async removeParamStatus(eventName, paramName) {
+    const paramSettings = await this.load();
+    if (paramSettings[eventName]) {
+      delete paramSettings[eventName][paramName];
+      if (Object.keys(paramSettings[eventName]).length === 0) {
+        delete paramSettings[eventName];
+      }
+      await this.save(paramSettings);
+    }
+  },
+
+  /**
+   * Get the status of a parameter for an event
+   * @param {string} eventName - Event name
+   * @param {string} paramName - Parameter name
+   * @returns {Promise<string|null>} Status ("optional", "excluded") or null if required
+   */
+  async getParamStatus(eventName, paramName) {
+    const paramSettings = await this.load();
+    return paramSettings[eventName]?.[paramName]?.status || null;
+  },
+
+  /**
+   * Check if a parameter is optional for an event
+   * @param {string} eventName - Event name
+   * @param {string} paramName - Parameter name
+   * @returns {Promise<boolean>}
+   */
+  async isOptional(eventName, paramName) {
+    const status = await this.getParamStatus(eventName, paramName);
+    return status === 'optional';
+  },
+
+  /**
+   * Check if a parameter is excluded for an event
+   * @param {string} eventName - Event name
+   * @param {string} paramName - Parameter name
+   * @returns {Promise<boolean>}
+   */
+  async isExcluded(eventName, paramName) {
+    const status = await this.getParamStatus(eventName, paramName);
+    return status === 'excluded';
+  },
+
+  /**
+   * Get all param settings for an event
+   * @param {string} eventName - Event name
+   * @returns {Promise<Object>} Map of param names to their settings
+   */
+  async getForEvent(eventName) {
+    const paramSettings = await this.load();
+    return paramSettings[eventName] || {};
+  },
+
+  /**
+   * Clear all param settings
+   * @returns {Promise<void>}
+   */
+  async clear() {
+    if (!isContextValid()) {
+      return;
+    }
+
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.remove([OPTIONAL_PARAMS_KEY], () => {
+          resolve();
+        });
+      } catch (e) {
+        resolve();
+      }
+    });
   }
 };
 

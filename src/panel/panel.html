@@ -24,9 +24,23 @@
           <button id="btn-clear" class="btn" title="Clear all">
             <span class="icon">&#128465;</span> Clear
           </button>
-          <button id="btn-export" class="btn btn-primary" title="Export to Excel">
-            <span class="icon">&#128229;</span> Export Excel
-          </button>
+          <div class="export-dropdown">
+            <button id="btn-export" class="btn btn-primary" title="Export">
+              <span class="icon">&#128229;</span> Export <span class="dropdown-arrow">&#9660;</span>
+            </button>
+            <div class="export-menu" id="export-menu">
+              <button id="btn-export-excel-images" class="export-option">
+                <span class="export-icon">&#128202;</span>
+                Excel (with images)
+                <span class="export-desc">Screenshots embedded in cells</span>
+              </button>
+              <button id="btn-export-zip" class="export-option">
+                <span class="export-icon">&#128230;</span>
+                ZIP (Excel + Screenshots)
+                <span class="export-desc">Separate image files</span>
+              </button>
+            </div>
+          </div>
         </div>
         <div class="toolbar-center">
           <input type="text" id="filter-input" placeholder="Filter events..." class="filter-input">
@@ -50,6 +64,7 @@
           <table class="request-table">
             <thead>
               <tr>
+                <th class="col-screenshot"></th>
                 <th class="col-status">Status</th>
                 <th class="col-time">Time</th>
                 <th class="col-event">Event</th>
@@ -154,8 +169,27 @@
     </div>
   </div>
 
-  <!-- SheetJS library for Excel export -->
+  <!-- Screenshot Modal -->
+  <div id="screenshot-modal" class="screenshot-modal">
+    <div class="screenshot-modal-content">
+      <div class="screenshot-modal-header">
+        <span id="screenshot-modal-title">Screenshot</span>
+        <button id="screenshot-modal-close" class="btn-close">&times;</button>
+      </div>
+      <div class="screenshot-modal-body">
+        <img id="screenshot-modal-image" src="" alt="Screenshot">
+      </div>
+      <div class="screenshot-modal-footer">
+        <span id="screenshot-modal-url" class="screenshot-url"></span>
+        <span id="screenshot-modal-time" class="screenshot-time"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Libraries -->
   <script src="../libs/xlsx.mini.min.js"></script>
+  <script src="../libs/exceljs.min.js"></script>
+  <script src="../libs/jszip.min.js"></script>
   <script type="module" src="panel.js"></script>
 </body>
 </html>

@@ -24,6 +24,13 @@ const capturedRequests = new Map();
 // Port name = tabId, so tabs[port.name] = tabs[tabId]
 const tabs = {};
 
+// Active visits per tab - tracks current page visit with documentId
+// Map<tabId, { documentId, url, visitId, screenshotId, timestamp }>
+const activeVisits = new Map();
+
+// Pending screenshot captures (waiting for delay)
+const pendingCaptures = new Map();
+
 console.log('[GA4 Capture] Service worker loading... timestamp:', Date.now());
 
 // Register webRequest listeners IMMEDIATELY at top level (MV3 requirement)
@@ -102,6 +109,9 @@ function handleBeforeRequest(details) {
     }
   }
   
+  // Get visit info for this tab
+  const visit = activeVisits.get(tabId);
+
   const request = {
     id: requestId,
     tabId,
@@ -111,7 +121,11 @@ function handleBeforeRequest(details) {
     postError,
     initiator: initiator || '',
     timestamp: new Date(timeStamp).toISOString(),
-    status: 'pending'
+    status: 'pending',
+    // Add visit tracking
+    visitId: visit?.visitId || null,
+    screenshotId: visit?.screenshotId || null,
+    visitUrl: visit?.url || null
   };
   
   // Store request
@@ -257,6 +271,7 @@ chrome.runtime.onConnect.addListener((port) => {
     msgArray.forEach((msg) => {
       if (msg.type === 'CLEAR') {
         capturedRequests.set(parseInt(tabId), []);
+        activeVisits.delete(parseInt(tabId));
       }
 
       if (msg.type === 'GET_REQUESTS') {
@@ -264,6 +279,14 @@ chrome.runtime.onConnect.addListener((port) => {
         port.postMessage({
           type: 'ALL_REQUESTS',
           requests
+        });
+      }
+
+      if (msg.type === 'GET_CURRENT_VISIT') {
+        const visit = activeVisits.get(parseInt(tabId));
+        port.postMessage({
+          type: 'CURRENT_VISIT',
+          visit: visit || null
         });
       }
     });
@@ -280,22 +303,131 @@ chrome.runtime.onConnect.addListener((port) => {
  */
 chrome.tabs.onRemoved.addListener((tabId) => {
   capturedRequests.delete(tabId);
+  activeVisits.delete(tabId);
+  if (pendingCaptures.has(tabId)) {
+    clearTimeout(pendingCaptures.get(tabId));
+    pendingCaptures.delete(tabId);
+  }
   delete tabs[tabId];
 });
 
 /**
- * Handle navigation (notify panel on new page load)
+ * Handle navigation commit (track new page visit)
  */
 chrome.webNavigation.onCommitted.addListener((details) => {
-  const { tabId, frameId, url } = details;
+  const { tabId, frameId, url, documentId, transitionType } = details;
 
-  // Only top-level frame and only if panel is open
-  if (frameId !== 0 || !tabHasDevToolsOpen(tabId)) return;
+  // Only top-level frame
+  if (frameId !== 0) return;
 
-  notifyDevTools(tabId, {
-    type: 'NAVIGATION',
-    url
+  // Skip chrome:// and extension:// URLs
+  if (url.startsWith('chrome://') || url.startsWith('chrome-extension://')) return;
+
+  // Create visit ID: tabId:documentId
+  const visitId = `${tabId}:${documentId}`;
+  const screenshotId = `${tabId}-${documentId}-${Date.now()}`;
+
+  // Store visit info
+  activeVisits.set(tabId, {
+    documentId,
+    url,
+    visitId,
+    screenshotId,
+    timestamp: Date.now(),
+    transitionType,
+    hasScreenshot: false
   });
+
+  console.log('[GA4 Capture] New visit:', visitId, url);
+
+  // Notify DevTools if connected
+  if (tabHasDevToolsOpen(tabId)) {
+    notifyDevTools(tabId, {
+      type: 'NAVIGATION',
+      url,
+      visitId,
+      screenshotId,
+      documentId,
+      transitionType
+    });
+  }
 });
+
+/**
+ * Handle page load completion - capture screenshot
+ */
+chrome.webNavigation.onCompleted.addListener((details) => {
+  const { tabId, frameId, url, documentId } = details;
+
+  // Only top-level frame
+  if (frameId !== 0) return;
+
+  // Skip chrome:// and extension:// URLs
+  if (url.startsWith('chrome://') || url.startsWith('chrome-extension://')) return;
+
+  // Cancel any pending capture for this tab
+  if (pendingCaptures.has(tabId)) {
+    clearTimeout(pendingCaptures.get(tabId));
+  }
+
+  // Delay capture to allow page rendering to complete
+  const timeoutId = setTimeout(() => {
+    captureScreenshot(tabId, documentId);
+    pendingCaptures.delete(tabId);
+  }, 500);
+
+  pendingCaptures.set(tabId, timeoutId);
+});
+
+/**
+ * Capture screenshot for a tab
+ */
+async function captureScreenshot(tabId, documentId) {
+  const visit = activeVisits.get(tabId);
+
+  // Verify we're still on the same document
+  if (!visit || visit.documentId !== documentId) {
+    console.log('[GA4 Capture] Document changed, skipping screenshot');
+    return;
+  }
+
+  try {
+    // Capture visible tab
+    const dataUrl = await chrome.tabs.captureVisibleTab(null, {
+      format: 'png',
+      quality: 80
+    });
+
+    // Update visit with screenshot status
+    visit.hasScreenshot = true;
+
+    // Notify DevTools panel with screenshot
+    if (tabHasDevToolsOpen(tabId)) {
+      notifyDevTools(tabId, {
+        type: 'SCREENSHOT_CAPTURED',
+        visitId: visit.visitId,
+        screenshotId: visit.screenshotId,
+        url: visit.url,
+        dataUrl,
+        timestamp: Date.now(),
+        documentId,
+        transitionType: visit.transitionType
+      });
+    }
+
+    console.log('[GA4 Capture] Screenshot captured for visit:', visit.visitId);
+  } catch (error) {
+    console.error('[GA4 Capture] Screenshot capture failed:', error.message);
+
+    // Notify panel about failure
+    if (tabHasDevToolsOpen(tabId)) {
+      notifyDevTools(tabId, {
+        type: 'SCREENSHOT_ERROR',
+        visitId: visit.visitId,
+        error: error.message
+      });
+    }
+  }
+}
 
 console.log('[GA4 Capture] Service worker ready');

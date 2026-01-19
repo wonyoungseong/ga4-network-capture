@@ -190,16 +190,21 @@ export function parsePostData(postData = '') {
 }
 
 /**
- * Parse compressed product format: id123~nmName~brBrand~ca美容液~qt1~pr3410
- * Each field is 2-char key followed by value, separated by ~
+ * Parse compressed product format: id123~nmName~brBrand~ca美容液~ca2化粧水~qt1~pr3410
+ * Keys can be 2-3 characters (e.g., ca, ca2, ca3, etc.), followed by value, separated by ~
  * Custom dimensions: k0=dimension_name, v0=dimension_value → "dimension_name: value"
  * @param {string} compressedValue - The compressed product string
  * @returns {Object} Parsed product with field names
  */
 function parseCompressedProduct(compressedValue) {
-  const lookup = {
+  // 3-char keys must be checked first (ca2, ca3, ca4, ca5)
+  const lookup3 = {
+    ca2: 'Category2', ca3: 'Category3', ca4: 'Category4', ca5: 'Category5'
+  };
+
+  // 2-char keys
+  const lookup2 = {
     id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
-    c2: 'Category2', c3: 'Category3', c4: 'Category4', c5: 'Category5',
     va: 'Variant', pr: 'Price', qt: 'Quantity', cc: 'Coupon Code',
     ps: 'Position', ds: 'Discount', ln: 'List Name', li: 'List ID',
     lp: 'List Position', af: 'Affiliation'
@@ -208,7 +213,6 @@ function parseCompressedProduct(compressedValue) {
   const result = {};
   const customDimKeys = {};  // k0 -> "apg_brand_code"
   const customDimVals = {};  // v0 -> "11177"
-  const customMetKeys = {};  // k0 for metrics
   const customMetVals = {};  // m0 -> metric value
 
   const parts = compressedValue.split('~');
@@ -216,9 +220,23 @@ function parseCompressedProduct(compressedValue) {
   for (const part of parts) {
     if (part.length < 2) continue;
 
-    // Try 2-char key first
-    let key = part.substring(0, 2).toLowerCase();
-    let value = part.substring(2);
+    let key, value, fieldName;
+
+    // Try 3-char key first (ca2, ca3, ca4, ca5)
+    if (part.length >= 3) {
+      const key3 = part.substring(0, 3).toLowerCase();
+      if (lookup3[key3]) {
+        key = key3;
+        value = part.substring(3);
+        fieldName = lookup3[key3];
+        result[fieldName] = value;
+        continue;
+      }
+    }
+
+    // Fall back to 2-char key
+    key = part.substring(0, 2).toLowerCase();
+    value = part.substring(2);
 
     // Custom dimension keys (k0, k1, etc.) - stores the dimension name
     if (/^k\d$/.test(key)) {
@@ -241,7 +259,7 @@ function parseCompressedProduct(compressedValue) {
       continue;
     }
 
-    const fieldName = lookup[key];
+    fieldName = lookup2[key];
     if (fieldName) {
       result[fieldName] = value;
     } else {
@@ -525,14 +543,15 @@ export function parseGA4Request(url, postData = null) {
         parsed.products[param.productIndex] = {};
       }
 
-      // Handle compressed product format
+      // Handle compressed product format - store with simple field keys
       if (param.compressedProduct) {
-        // Merge compressed product fields with "Product N FieldName" format
         for (const [fieldName, fieldValue] of Object.entries(param.compressedProduct)) {
-          parsed.products[param.productIndex][`Product ${param.productIndex} ${fieldName}`] = fieldValue;
+          parsed.products[param.productIndex][fieldName] = fieldValue;
         }
       } else {
-        parsed.products[param.productIndex][param.field] = value;
+        // Extract simple field name from "Product N FieldName" format
+        const simpleField = param.field.replace(/^Product \d+ /, '');
+        parsed.products[param.productIndex][simpleField] = value;
       }
     }
     // Common parameters (handle batched keys like cu[0] -> cu)
