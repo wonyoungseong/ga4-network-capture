@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "GA4 Network Capture",
+  "version": "1.0.0",
+  "description": "Capture and export GA4 network requests to CSV",
+  "permissions": [
+    "webRequest",
+    "webNavigation",
+    "storage",
+    "tabs",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background/service-worker.js"
+  },
+  "devtools_page": "devtools/devtools.html",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

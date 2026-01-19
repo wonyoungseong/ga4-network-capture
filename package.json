@@ -1,0 +1,15 @@
+{
+  "name": "01.extention_ga4networkcapture_",
+  "version": "1.0.0",
+  "description": "Chrome DevTools Extension to capture and export Google Analytics 4 (GA4) network requests to CSV.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "playwright": "^1.57.0"
+  }
+}

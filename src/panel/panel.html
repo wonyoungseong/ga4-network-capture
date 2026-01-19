@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>GA4 Capture</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <div class="container">
+    <!-- Toolbar -->
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <button id="btn-clear" class="btn" title="Clear all">
+          <span class="icon">🗑️</span> Clear
+        </button>
+        <button id="btn-export" class="btn btn-primary" title="Export to CSV">
+          <span class="icon">📥</span> Export CSV
+        </button>
+      </div>
+      <div class="toolbar-center">
+        <input type="text" id="filter-input" placeholder="Filter events..." class="filter-input">
+        <select id="filter-event" class="filter-select">
+          <option value="">All Events</option>
+        </select>
+      </div>
+      <div class="toolbar-right">
+        <span id="request-count" class="count-badge">0 requests</span>
+        <label class="toggle">
+          <input type="checkbox" id="auto-scroll" checked>
+          <span>Auto-scroll</span>
+        </label>
+      </div>
+    </div>
+    
+    <!-- Main Content -->
+    <div class="main-content">
+      <!-- Request List -->
+      <div class="request-list-container">
+        <table class="request-table">
+          <thead>
+            <tr>
+              <th class="col-status">Status</th>
+              <th class="col-time">Time</th>
+              <th class="col-event">Event</th>
+              <th class="col-measurement">Measurement ID</th>
+              <th class="col-page">Page</th>
+            </tr>
+          </thead>
+          <tbody id="request-list">
+            <!-- Requests will be inserted here -->
+          </tbody>
+        </table>
+        <div id="empty-state" class="empty-state">
+          <div class="empty-icon">📊</div>
+          <div class="empty-title">No GA4 requests captured yet</div>
+          <div class="empty-subtitle">Navigate to a page with GA4 tracking to see requests</div>
+        </div>
+      </div>
+      
+      <!-- Detail Panel -->
+      <div class="detail-panel" id="detail-panel">
+        <div class="detail-header">
+          <span id="detail-title">Request Details</span>
+          <button id="btn-close-detail" class="btn-close">×</button>
+        </div>
+        <div class="detail-content" id="detail-content">
+          <!-- Request details will be inserted here -->
+        </div>
+      </div>
+    </div>
+  </div>
+  
+  <script type="module" src="panel.js"></script>
+</body>
+</html>
