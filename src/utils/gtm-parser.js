@@ -17,8 +17,10 @@ export function parseGTMContainer(jsonData) {
   // Build variable map: variable name -> variable definition
   const variables = buildVariableMap(container.variable || []);
 
-  // Find GA4 tags (type: gaawe)
-  const ga4Tags = (container.tag || []).filter(tag => tag.type === 'gaawe');
+  // Find GA4 tags (type: gaawe) and Google Tags (type: googtag)
+  const ga4Tags = (container.tag || []).filter(tag =>
+    tag.type === 'gaawe' || tag.type === 'googtag'
+  );
 
   // Extract common parameters from Event Settings Variable
   let commonParameters = [];
@@ -36,6 +38,7 @@ export function parseGTMContainer(jsonData) {
 
     return {
       tagName: tag.name,
+      tagType: tag.type, // 'gaawe' or 'googtag'
       eventName,
       parameters,
       itemsSchema,
@@ -129,6 +132,14 @@ function extractCommonParameters(varName, variables) {
  */
 function extractEventName(tag) {
   const params = tag.parameter || [];
+
+  // For googtag (Google Tag / Config), default event is page_view
+  if (tag.type === 'googtag') {
+    const eventNameParam = params.find(p => p.key === 'eventName');
+    return eventNameParam?.value || 'page_view';
+  }
+
+  // For gaawe (GA4 Event)
   const eventNameParam = params.find(p => p.key === 'eventName');
   return eventNameParam?.value || '';
 }
@@ -142,7 +153,27 @@ function extractEventParameters(tag) {
   const params = [];
   const tagParams = tag.parameter || [];
 
-  // Find eventSettingsTable
+  // For googtag (Google Tag / Config), check configSettingsTable
+  if (tag.type === 'googtag') {
+    const configTable = tagParams.find(p => p.key === 'configSettingsTable');
+    if (configTable && configTable.list) {
+      configTable.list.forEach(item => {
+        const paramMap = item.map || [];
+        const nameEntry = paramMap.find(m => m.key === 'parameter');
+        const valueEntry = paramMap.find(m => m.key === 'parameterValue');
+
+        if (nameEntry) {
+          params.push({
+            name: nameEntry.value,
+            value: valueEntry?.value || '',
+            type: isVariableReference(valueEntry?.value) ? 'variable' : 'static'
+          });
+        }
+      });
+    }
+  }
+
+  // Find eventSettingsTable (for both gaawe and googtag)
   const settingsTable = tagParams.find(p => p.key === 'eventSettingsTable');
   if (settingsTable && settingsTable.list) {
     settingsTable.list.forEach(item => {

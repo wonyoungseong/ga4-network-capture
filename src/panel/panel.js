@@ -5,6 +5,7 @@
 
 import { parseGA4Request, flattenForCSV, GA4_PARAMS, PARAM_GROUPS } from '../utils/ga4-parser.js';
 import { toCSV, downloadCSV, generateFilename } from '../utils/csv-export.js';
+import { generateExcel, downloadExcel, generateExcelFilename } from '../utils/excel-export.js';
 import { parseGTMContainer, compareWithSchema } from '../utils/gtm-parser.js';
 import { SchemaStorage, readFileAsText, parseJSONSafely } from '../utils/schema-storage.js';
 
@@ -29,6 +30,7 @@ const elements = {
   detailPanel: document.getElementById('detail-panel'),
   detailTitle: document.getElementById('detail-title'),
   detailContent: document.getElementById('detail-content'),
+  panelResizer: document.getElementById('panel-resizer'),
   filterInput: document.getElementById('filter-input'),
   filterEvent: document.getElementById('filter-event'),
   autoScroll: document.getElementById('auto-scroll'),
@@ -60,11 +62,55 @@ async function init() {
   setupEventListeners();
   setupTabNavigation();
   setupSchemaListeners();
+  setupPanelResizer();
 
   // Load saved schema
   await loadSavedSchema();
 
   console.log('[GA4 Capture] Panel initialized, waiting for messages from devtools.js');
+}
+
+/**
+ * Setup panel resizer for detail panel
+ */
+function setupPanelResizer() {
+  const resizer = elements.panelResizer;
+  const detailPanel = elements.detailPanel;
+
+  if (!resizer || !detailPanel) return;
+
+  let isResizing = false;
+  let startX = 0;
+  let startWidth = 0;
+
+  resizer.addEventListener('mousedown', (e) => {
+    isResizing = true;
+    startX = e.clientX;
+    startWidth = detailPanel.offsetWidth;
+
+    resizer.classList.add('resizing');
+    document.body.classList.add('resizing');
+
+    e.preventDefault();
+  });
+
+  document.addEventListener('mousemove', (e) => {
+    if (!isResizing) return;
+
+    // Calculate new width (dragging left increases width, right decreases)
+    const diff = startX - e.clientX;
+    const newWidth = Math.max(250, Math.min(startWidth + diff, window.innerWidth * 0.7));
+
+    detailPanel.style.width = newWidth + 'px';
+  });
+
+  document.addEventListener('mouseup', () => {
+    if (isResizing) {
+      isResizing = false;
+      resizer.classList.remove('resizing');
+      document.body.classList.remove('resizing');
+    }
+  });
 }
 
 /**
@@ -246,6 +292,8 @@ function renderSchemaEvents(events) {
   elements.schemaEventsList.innerHTML = events.map((event, index) => {
     const paramCount = event.parameters.length;
     const hasItems = event.itemsSchema && event.itemsSchema.length > 0;
+    const tagTypeLabel = event.tagType === 'googtag' ? 'Config' : 'Event';
+    const tagTypeClass = event.tagType === 'googtag' ? 'tag-type-config' : 'tag-type-event';
 
     return `
       <div class="schema-event-item" data-event-index="${index}">
@@ -253,6 +301,7 @@ function renderSchemaEvents(events) {
           <span class="event-expand-icon">&#9654;</span>
           <span class="event-name-label">${event.eventName}</span>
           <span class="event-param-count">${paramCount} parameters</span>
+          <span class="event-tag-type ${tagTypeClass}">${tagTypeLabel}</span>
           <span class="event-tag-name">${event.tagName}</span>
         </div>
         <div class="schema-event-content">
@@ -370,7 +419,7 @@ function setupEventListeners() {
   });
 
   // Export button
-  elements.btnExport.addEventListener('click', exportToCSV);
+  elements.btnExport.addEventListener('click', exportToExcel);
 
   // Close detail panel
   elements.btnCloseDetail.addEventListener('click', hideDetailPanel);
@@ -626,6 +675,7 @@ function selectRequest(request, row) {
 function showDetailPanel(request) {
   const parsed = request.parsed;
   elements.detailPanel.classList.add('visible');
+  elements.panelResizer.classList.add('visible');
 
   elements.detailTitle.textContent = parsed.requestType || 'Request Details';
 
@@ -690,7 +740,7 @@ function showDetailPanel(request) {
       if (currentSchema) {
         const schemaMatch = getSchemaMatchInfo(eventName);
         if (schemaMatch.matched) {
-          html += renderSchemaComparisonHTML(event, schemaMatch.schema);
+          html += renderSchemaComparisonHTML(event, schemaMatch.schema, parsed.products, parsed.common);
         }
       }
 
@@ -745,11 +795,6 @@ function showDetailPanel(request) {
       </div>`;
   }
 
-  // Common Parameters Schema Comparison
-  if (currentSchema && currentSchema.commonParameters.length > 0) {
-    html += renderCommonParamsComparisonHTML(parsed);
-  }
-
   // Raw request
   html += `
     <div class="detail-section">
@@ -779,131 +824,313 @@ function showDetailPanel(request) {
 }
 
 /**
- * Render schema comparison HTML for an event
+ * Map between schema parameter names and GA4 common parameter keys
+ * Schema name -> GA4 key (in parsed.common)
  */
-function renderSchemaComparisonHTML(event, eventSchema) {
+const SCHEMA_TO_GA4_COMMON_MAP = {
+  'currency': 'cu',
+  'transaction_id': 'ti',
+  'affiliation': 'ta',
+  'value': 'tr',  // Transaction Revenue
+  'shipping': 'ts',
+  'tax': 'tt'
+};
+
+/**
+ * Find actual value for a schema parameter
+ * Checks event.params first, then falls back to common params with mapping
+ * @param {string} schemaParamName - Parameter name from schema (e.g., 'currency')
+ * @param {Object} eventParams - Event parameters (event.params)
+ * @param {Object} commonParams - Common GA4 parameters (parsed.common)
+ * @returns {Object|null} - { value, source } or null if not found
+ */
+function findActualParamValue(schemaParamName, eventParams, commonParams) {
+  // First check in event params (ep.currency -> event.params.currency)
+  if (eventParams[schemaParamName] !== undefined) {
+    const val = eventParams[schemaParamName];
+    return { value: val.value !== undefined ? val.value : val, source: 'event' };
+  }
+
+  // Check with GA4 common key mapping (currency -> cu in common)
+  const ga4Key = SCHEMA_TO_GA4_COMMON_MAP[schemaParamName];
+  if (ga4Key && commonParams[ga4Key] !== undefined) {
+    return { value: commonParams[ga4Key], source: 'common' };
+  }
+
+  // Also check if the schema param name exists directly in common (unlikely but possible)
+  if (commonParams[schemaParamName] !== undefined) {
+    return { value: commonParams[schemaParamName], source: 'common' };
+  }
+
+  return null;
+}
+
+/**
+ * Render schema comparison HTML for an event
+ * @param {Object} event - Captured event data
+ * @param {Object} eventSchema - Schema for this event
+ * @param {Object} products - Products data from parsed request (pr[n] data)
+ * @param {Object} ga4Common - Common GA4 parameters from parsed.common
+ */
+function renderSchemaComparisonHTML(event, eventSchema, products = {}, ga4Common = {}) {
   const actualParams = event.params || {};
-  const expectedParams = [...(eventSchema.parameters || [])];
+
+  // Separate user properties from regular parameters
+  const eventParams = (eventSchema.parameters || []).filter(p =>
+    p.name !== 'items' && p.name !== 'ecommerce' && !p.isUserProperty
+  );
+  const userPropertyParams = (eventSchema.parameters || []).filter(p => p.isUserProperty);
+
+  // Combine event parameters with common parameters (exclude user_scope variables)
+  const commonParams = (currentSchema.commonParameters || []).filter(p =>
+    !p.name.startsWith('user_') && !isUserScopeParam(p.name)
+  );
+  const userScopeCommonParams = (currentSchema.commonParameters || []).filter(p =>
+    p.name.startsWith('user_') || isUserScopeParam(p.name)
+  );
+
+  const expectedParams = [...eventParams, ...commonParams];
 
   const present = [];
   const missing = [];
   const extra = [];
+  const userScopePresent = [];
+  const userScopeMissing = [];
 
-  // Check expected params
+  // Check expected params (regular)
   expectedParams.forEach(ep => {
-    const actualValue = actualParams[ep.name];
-    if (actualValue !== undefined) {
-      present.push({ name: ep.name, value: actualValue.value || actualValue, expected: ep.value });
+    const found = findActualParamValue(ep.name, actualParams, ga4Common);
+    if (found) {
+      present.push({ name: ep.name, value: found.value, expected: ep.value, source: found.source });
     } else {
       missing.push({ name: ep.name, expected: ep.value });
     }
   });
 
-  // Check extra params
+  // Check user scope params (common + user properties from tag)
+  const allUserScopeParams = [...userScopeCommonParams, ...userPropertyParams];
+  allUserScopeParams.forEach(ep => {
+    const paramName = ep.isUserProperty ? ep.name.replace('user_property:', '') : ep.name;
+    const found = findActualParamValue(paramName, actualParams, ga4Common);
+    if (found) {
+      userScopePresent.push({ name: paramName, value: found.value, expected: ep.value, source: found.source });
+    } else {
+      userScopeMissing.push({ name: paramName, expected: ep.value });
+    }
+  });
+
+  // Check extra params (exclude common parameters from "not in schema")
+  const allExpectedNames = new Set([
+    ...expectedParams.map(ep => ep.name),
+    ...allUserScopeParams.map(ep => ep.isUserProperty ? ep.name.replace('user_property:', '') : ep.name),
+    ...allUserScopeParams.map(ep => ep.name)
+  ]);
   Object.keys(actualParams).forEach(key => {
-    const isExpected = expectedParams.some(ep => ep.name === key);
-    if (!isExpected) {
+    if (!allExpectedNames.has(key)) {
       const val = actualParams[key];
       extra.push({ name: key, value: val.value || val });
     }
   });
-
-  if (present.length === 0 && missing.length === 0 && extra.length === 0) {
-    return '';
-  }
 
   let html = `
     <div class="schema-comparison">
       <div class="schema-comparison-title">Schema Match: ${eventSchema.tagName}</div>`;
 
   // Present parameters
-  present.forEach(p => {
-    html += `
-      <div class="param-row">
-        <span class="param-status present">&#10003;</span>
-        <span class="param-name">${p.name}</span>
-        <span class="param-value">${p.value}</span>
-      </div>`;
-  });
+  if (present.length > 0) {
+    html += `<div class="param-section-label">Parameters (${present.length}/${expectedParams.length})</div>`;
+    present.forEach(p => {
+      html += `
+        <div class="param-row">
+          <span class="param-status present">&#10003;</span>
+          <span class="param-name">${p.name}</span>
+          <span class="param-value">${p.value}</span>
+        </div>`;
+    });
+  }
 
   // Missing parameters
-  missing.forEach(p => {
-    html += `
-      <div class="param-row">
-        <span class="param-status missing">&#10007;</span>
-        <span class="param-name">${p.name}</span>
-        <span class="param-expected">(missing)</span>
-      </div>`;
-  });
+  if (missing.length > 0) {
+    html += `<div class="param-section-label" style="color: #f48771;">Missing Parameters (${missing.length})</div>`;
+    missing.forEach(p => {
+      html += `
+        <div class="param-row">
+          <span class="param-status missing">&#10007;</span>
+          <span class="param-name">${p.name}</span>
+          <span class="param-expected">(missing)</span>
+        </div>`;
+    });
+  }
+
+  // User Scope parameters (optional - only sent on first hit)
+  if (allUserScopeParams.length > 0) {
+    const userScopeLabel = userScopePresent.length > 0
+      ? `User Scope (${userScopePresent.length}/${allUserScopeParams.length} - optional)`
+      : `User Scope (optional - not in this hit)`;
+    html += `<div class="param-section-label" style="color: #9cdcfe;">${userScopeLabel}</div>`;
+
+    userScopePresent.forEach(p => {
+      html += `
+        <div class="param-row">
+          <span class="param-status present">&#10003;</span>
+          <span class="param-name">${p.name}</span>
+          <span class="param-value">${p.value}</span>
+        </div>`;
+    });
+
+    // Only show missing user scope if some are present (indicates partial data)
+    if (userScopePresent.length > 0 && userScopeMissing.length > 0) {
+      userScopeMissing.forEach(p => {
+        html += `
+          <div class="param-row">
+            <span class="param-status" style="color: #6d6d6d;">-</span>
+            <span class="param-name" style="color: #6d6d6d;">${p.name}</span>
+            <span class="param-expected" style="color: #6d6d6d;">(not in this hit)</span>
+          </div>`;
+      });
+    }
+  }
 
   // Extra parameters
-  extra.forEach(p => {
-    html += `
-      <div class="param-row">
-        <span class="param-status extra">?</span>
-        <span class="param-name">${p.name}</span>
-        <span class="param-value">${p.value}</span>
-        <span class="param-expected">(not in schema)</span>
-      </div>`;
-  });
+  if (extra.length > 0) {
+    html += `<div class="param-section-label" style="color: #dcdcaa;">Extra Parameters (${extra.length})</div>`;
+    extra.forEach(p => {
+      html += `
+        <div class="param-row">
+          <span class="param-status extra">?</span>
+          <span class="param-name">${p.name}</span>
+          <span class="param-value">${p.value}</span>
+        </div>`;
+    });
+  }
+
+  // Items comparison (if schema has itemsSchema)
+  if (eventSchema.itemsSchema && eventSchema.itemsSchema.length > 0) {
+    html += renderItemsComparisonHTML(eventSchema.itemsSchema, products);
+  }
 
   html += '</div>';
   return html;
 }
 
 /**
- * Render common parameters comparison HTML
+ * Check if parameter name is a user scope parameter
  */
-function renderCommonParamsComparisonHTML(parsed) {
-  const commonParams = currentSchema.commonParameters;
-  const allEventParams = {};
+function isUserScopeParam(name) {
+  const userScopePatterns = [
+    'user_id', 'user_type', 'user_status', 'user_tier',
+    'membership', 'login_status', 'customer_type'
+  ];
+  const lowerName = name.toLowerCase();
+  return userScopePatterns.some(pattern => lowerName.includes(pattern));
+}
 
-  // Collect all event params
-  parsed.events.forEach(event => {
-    Object.entries(event.params || {}).forEach(([key, data]) => {
-      allEventParams[key] = data.value || data;
+/**
+ * Map between items schema property names and pr[n] field names
+ */
+const ITEMS_TO_PR_MAP = {
+  'item_id': 'ID',
+  'item_name': 'Name',
+  'item_brand': 'Brand',
+  'item_category': 'Category',
+  'item_category2': 'Category',  // Same field, different levels
+  'item_category3': 'Category',
+  'item_category4': 'Category',
+  'item_category5': 'Category',
+  'item_variant': 'Variant',
+  'price': 'Price',
+  'quantity': 'Quantity',
+  'coupon': 'Coupon Code',
+  'index': 'Position',
+  'discount': 'Discount',
+  'affiliation': 'Affiliation',
+  'item_list_name': 'List Name',
+  'item_list_id': 'List ID'
+};
+
+/**
+ * Render items comparison HTML
+ * @param {Array} itemsSchema - Expected item properties from schema
+ * @param {Object} products - Products data from parsed request
+ */
+function renderItemsComparisonHTML(itemsSchema, products) {
+  const productEntries = Object.entries(products);
+
+  let html = `<div class="items-comparison-section">
+    <div class="param-section-label">Items (${productEntries.length} products)</div>`;
+
+  if (productEntries.length === 0) {
+    html += `<div class="param-row">
+      <span class="param-status missing">&#10007;</span>
+      <span class="param-name">No products captured</span>
+    </div>`;
+  } else {
+    // For each product, compare with schema
+    productEntries.forEach(([idx, product]) => {
+      html += `<div class="item-entry">
+        <div class="item-entry-header">Product ${idx}</div>`;
+
+      const presentProps = [];
+      const missingProps = [];
+
+      // Check each schema property
+      itemsSchema.forEach(schemaProp => {
+        const prFieldName = ITEMS_TO_PR_MAP[schemaProp];
+        let found = false;
+        let foundValue = null;
+
+        if (prFieldName) {
+          // Look for "Product N FieldName" in product data
+          const fullFieldName = `Product ${idx} ${prFieldName}`;
+          if (product[fullFieldName] !== undefined) {
+            found = true;
+            foundValue = product[fullFieldName];
+          }
+        }
+
+        // Also check for custom properties (not in standard mapping)
+        if (!found) {
+          // Check if there's a matching field in product
+          Object.keys(product).forEach(key => {
+            if (key.toLowerCase().includes(schemaProp.toLowerCase().replace('item_', ''))) {
+              found = true;
+              foundValue = product[key];
+            }
+          });
+        }
+
+        if (found) {
+          presentProps.push({ name: schemaProp, value: foundValue });
+        } else {
+          missingProps.push({ name: schemaProp });
+        }
+      });
+
+      // Display present properties
+      presentProps.forEach(p => {
+        html += `
+          <div class="param-row">
+            <span class="param-status present">&#10003;</span>
+            <span class="param-name">${p.name}</span>
+            <span class="param-value">${p.value}</span>
+          </div>`;
+      });
+
+      // Display missing properties
+      missingProps.forEach(p => {
+        html += `
+          <div class="param-row">
+            <span class="param-status missing">&#10007;</span>
+            <span class="param-name">${p.name}</span>
+            <span class="param-expected">(missing)</span>
+          </div>`;
+      });
+
+      html += `</div>`; // .item-entry
     });
-  });
-
-  const present = [];
-  const missing = [];
-
-  commonParams.forEach(cp => {
-    if (allEventParams[cp.name] !== undefined) {
-      present.push({ name: cp.name, value: allEventParams[cp.name], expected: cp.value });
-    } else {
-      missing.push({ name: cp.name, expected: cp.value });
-    }
-  });
-
-  if (present.length === 0 && missing.length === 0) {
-    return '';
   }
 
-  let html = `
-    <div class="detail-section">
-      <div class="detail-section-title">Common Parameters (Schema)</div>
-      <div class="schema-comparison">`;
-
-  present.forEach(p => {
-    html += `
-      <div class="param-row">
-        <span class="param-status present">&#10003;</span>
-        <span class="param-name">${p.name}</span>
-        <span class="param-value">${p.value}</span>
-      </div>`;
-  });
-
-  missing.forEach(p => {
-    html += `
-      <div class="param-row">
-        <span class="param-status missing">&#10007;</span>
-        <span class="param-name">${p.name}</span>
-        <span class="param-expected">(missing)</span>
-      </div>`;
-  });
-
-  html += '</div></div>';
+  html += `</div>`; // .items-comparison-section
   return html;
 }
 
@@ -936,6 +1163,7 @@ function setupEventTabHandlers() {
  */
 function hideDetailPanel() {
   elements.detailPanel.classList.remove('visible');
+  elements.panelResizer.classList.remove('visible');
   selectedRequest = null;
   document.querySelectorAll('.request-table tbody tr').forEach(r => r.classList.remove('selected'));
 }
@@ -974,33 +1202,30 @@ function updateUI() {
 }
 
 /**
- * Export to CSV
+ * Export to Excel with event-based sheets
  */
-function exportToCSV() {
+function exportToExcel() {
   if (!requests.length) {
     alert('No requests to export');
     return;
   }
 
-  // Flatten all requests for CSV
-  const allRows = [];
-
+  // Ensure all requests are parsed
   requests.forEach(request => {
     if (!request.parsed) {
       request.parsed = parseGA4Request(request.url, request.postData);
     }
-    const rows = flattenForCSV(request.parsed);
-    allRows.push(...rows);
   });
 
-  if (!allRows.length) {
-    alert('No events to export');
-    return;
+  try {
+    // Generate Excel file with current schema
+    const blob = generateExcel(requests, currentSchema);
+    const filename = generateExcelFilename('ga4-capture');
+    downloadExcel(blob, filename);
+  } catch (error) {
+    console.error('[GA4 Capture] Excel export error:', error);
+    alert('Error exporting to Excel: ' + error.message);
   }
-
-  const csvContent = toCSV(allRows);
-  const filename = generateFilename('ga4-capture');
-  downloadCSV(csvContent, filename);
 }
 
 // Initialize when DOM is ready

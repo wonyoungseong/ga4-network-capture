@@ -190,6 +190,83 @@ export function parsePostData(postData = '') {
 }
 
 /**
+ * Parse compressed product format: id123~nmName~brBrand~ca美容液~qt1~pr3410
+ * Each field is 2-char key followed by value, separated by ~
+ * Custom dimensions: k0=dimension_name, v0=dimension_value → "dimension_name: value"
+ * @param {string} compressedValue - The compressed product string
+ * @returns {Object} Parsed product with field names
+ */
+function parseCompressedProduct(compressedValue) {
+  const lookup = {
+    id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
+    c2: 'Category2', c3: 'Category3', c4: 'Category4', c5: 'Category5',
+    va: 'Variant', pr: 'Price', qt: 'Quantity', cc: 'Coupon Code',
+    ps: 'Position', ds: 'Discount', ln: 'List Name', li: 'List ID',
+    lp: 'List Position', af: 'Affiliation'
+  };
+
+  const result = {};
+  const customDimKeys = {};  // k0 -> "apg_brand_code"
+  const customDimVals = {};  // v0 -> "11177"
+  const customMetKeys = {};  // k0 for metrics
+  const customMetVals = {};  // m0 -> metric value
+
+  const parts = compressedValue.split('~');
+
+  for (const part of parts) {
+    if (part.length < 2) continue;
+
+    // Try 2-char key first
+    let key = part.substring(0, 2).toLowerCase();
+    let value = part.substring(2);
+
+    // Custom dimension keys (k0, k1, etc.) - stores the dimension name
+    if (/^k\d$/.test(key)) {
+      const idx = key.charAt(1);
+      customDimKeys[idx] = value;
+      continue;
+    }
+
+    // Custom dimension values (v0, v1, etc.) - stores the dimension value
+    if (/^v\d$/.test(key)) {
+      const idx = key.charAt(1);
+      customDimVals[idx] = value;
+      continue;
+    }
+
+    // Custom metric values (m0, m1, etc.)
+    if (/^m\d$/.test(key)) {
+      const idx = key.charAt(1);
+      customMetVals[idx] = value;
+      continue;
+    }
+
+    const fieldName = lookup[key];
+    if (fieldName) {
+      result[fieldName] = value;
+    } else {
+      // Unknown key, store as-is
+      result[key] = value;
+    }
+  }
+
+  // Merge custom dimensions: k0 + v0 → "apg_brand_code: 11177"
+  for (const idx of Object.keys(customDimKeys)) {
+    const dimName = customDimKeys[idx];
+    const dimValue = customDimVals[idx] || '';
+    result[dimName] = dimValue;
+  }
+
+  // Merge custom metrics: metric key + m value
+  for (const idx of Object.keys(customMetVals)) {
+    const metricName = customDimKeys[idx] || `Metric ${idx}`;
+    result[`${metricName} (metric)`] = customMetVals[idx];
+  }
+
+  return result;
+}
+
+/**
  * Handle special GA4 parameter patterns (Omnibug style)
  */
 function handleQueryParam(name, value) {
@@ -256,8 +333,8 @@ function handleQueryParam(name, value) {
       group: 'contentgroup'
     };
   }
-  // Promotions: promo1id, promo1nm, etc.
-  else if (/^promo(\d+)([a-z]{2})$/i.test(name)) {
+  // Promotions: promo1id, promo1nm, etc. (also handles batched: promo1id[0])
+  else if (/^promo(\d+)([a-z]{2})(?:\[\d+\])?$/i.test(name)) {
     const lookup = { id: 'ID', nm: 'Name', cr: 'Creative', ps: 'Position' };
     const type = lookup[RegExp.$2] || RegExp.$2;
     result = {
@@ -267,13 +344,27 @@ function handleQueryParam(name, value) {
       group: 'promo'
     };
   }
-  // Products: pr1id, pr1nm, pr1br, etc.
-  else if (/^pr(\d+)([a-z]{2})$/i.test(name)) {
+  // Compressed product format: pr1=id123~nmName~brBrand (also handles batched: pr1[0])
+  else if (/^pr(\d+)(?:\[\d+\])?$/i.test(name) && value.includes('~')) {
+    const productIndex = parseInt(RegExp.$1, 10);
+    result = {
+      key: name,
+      field: `Product ${productIndex} (compressed)`,
+      value,
+      group: 'ecommerce',
+      productIndex,
+      compressedProduct: parseCompressedProduct(value)
+    };
+  }
+  // Products: pr1id, pr1nm, pr1br, etc. (also handles batched: pr1id[0])
+  else if (/^pr(\d+)([a-z]{2}\d*)(?:\[\d+\])?$/i.test(name)) {
     const lookup = {
       id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
-      va: 'Variant', pr: 'Price', qt: 'Quantity', cc: 'Coupon Code', ps: 'Position'
+      va: 'Variant', pr: 'Price', qt: 'Quantity', cc: 'Coupon Code', ps: 'Position',
+      ln: 'List Name', li: 'List ID', lp: 'List Position', ds: 'Discount'
     };
-    const type = lookup[RegExp.$2] || RegExp.$2;
+    const fieldKey = RegExp.$2.toLowerCase();
+    const type = lookup[fieldKey] || fieldKey;
     result = {
       key: name,
       field: `Product ${RegExp.$1} ${type}`,
@@ -282,8 +373,8 @@ function handleQueryParam(name, value) {
       productIndex: parseInt(RegExp.$1, 10)
     };
   }
-  // Product custom dimensions/metrics: pr1cd1, pr1cm1
-  else if (/^pr(\d+)(cd|cm)(\d+)$/i.test(name)) {
+  // Product custom dimensions/metrics: pr1cd1, pr1cm1 (also handles batched)
+  else if (/^pr(\d+)(cd|cm)(\d+)(?:\[\d+\])?$/i.test(name)) {
     const lookup = { cd: 'Dimension', cm: 'Metric' };
     const type = lookup[RegExp.$2] || '';
     result = {
@@ -294,8 +385,8 @@ function handleQueryParam(name, value) {
       productIndex: parseInt(RegExp.$1, 10)
     };
   }
-  // Impression lists: il1nm
-  else if (/^il(\d+)nm$/i.test(name)) {
+  // Impression lists: il1nm (also handles batched)
+  else if (/^il(\d+)nm(?:\[\d+\])?$/i.test(name)) {
     result = {
       key: name,
       field: `Impression List ${RegExp.$1}`,
@@ -303,8 +394,8 @@ function handleQueryParam(name, value) {
       group: 'ecommerce'
     };
   }
-  // Impression list products: il1pi1id, il1pi1nm, etc.
-  else if (/^il(\d+)pi(\d+)([a-z]{2})$/i.test(name)) {
+  // Impression list products: il1pi1id, il1pi1nm, etc. (also handles batched)
+  else if (/^il(\d+)pi(\d+)([a-z]{2})(?:\[\d+\])?$/i.test(name)) {
     const lookup = {
       id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
       va: 'Variant', pr: 'Price', ps: 'Position'
@@ -317,13 +408,15 @@ function handleQueryParam(name, value) {
       group: 'ecommerce'
     };
   }
-  // Known parameters
-  else if (GA4_PARAMS[name]) {
+  // Known parameters (also handles batched: cu[0], ta[0], etc.)
+  else if (GA4_PARAMS[name] || GA4_PARAMS[name.replace(/\[\d+\]$/, '')]) {
+    const cleanName = name.replace(/\[\d+\]$/, '');
+    const paramDef = GA4_PARAMS[cleanName];
     result = {
       key: name,
-      field: GA4_PARAMS[name].name,
+      field: paramDef.name,
       value,
-      group: GA4_PARAMS[name].group || 'general'
+      group: paramDef.group || 'general'
     };
   }
   // Unknown parameters
@@ -431,11 +524,23 @@ export function parseGA4Request(url, postData = null) {
       if (!parsed.products[param.productIndex]) {
         parsed.products[param.productIndex] = {};
       }
-      parsed.products[param.productIndex][param.field] = value;
+
+      // Handle compressed product format
+      if (param.compressedProduct) {
+        // Merge compressed product fields with "Product N FieldName" format
+        for (const [fieldName, fieldValue] of Object.entries(param.compressedProduct)) {
+          parsed.products[param.productIndex][`Product ${param.productIndex} ${fieldName}`] = fieldValue;
+        }
+      } else {
+        parsed.products[param.productIndex][param.field] = value;
+      }
     }
-    // Common parameters
-    else if (GA4_PARAMS[key]) {
-      parsed.common[key] = value;
+    // Common parameters (handle batched keys like cu[0] -> cu)
+    else {
+      const cleanKey = key.replace(/\[\d+\]$/, '');
+      if (GA4_PARAMS[cleanKey]) {
+        parsed.common[cleanKey] = value;
+      }
     }
   }
   

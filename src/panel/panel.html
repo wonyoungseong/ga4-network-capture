@@ -24,8 +24,8 @@
           <button id="btn-clear" class="btn" title="Clear all">
             <span class="icon">&#128465;</span> Clear
           </button>
-          <button id="btn-export" class="btn btn-primary" title="Export to CSV">
-            <span class="icon">&#128229;</span> Export CSV
+          <button id="btn-export" class="btn btn-primary" title="Export to Excel">
+            <span class="icon">&#128229;</span> Export Excel
           </button>
         </div>
         <div class="toolbar-center">
@@ -68,6 +68,9 @@
             <div class="empty-subtitle">Navigate to a page with GA4 tracking to see requests</div>
           </div>
         </div>
+
+        <!-- Resizer -->
+        <div class="panel-resizer" id="panel-resizer"></div>
 
         <!-- Detail Panel -->
         <div class="detail-panel" id="detail-panel">
@@ -151,6 +154,8 @@
     </div>
   </div>
 
+  <!-- SheetJS library for Excel export -->
+  <script src="../libs/xlsx.mini.min.js"></script>
   <script type="module" src="panel.js"></script>
 </body>
 </html>

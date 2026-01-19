@@ -6,6 +6,17 @@
 const STORAGE_KEY = 'gtm_schema';
 
 /**
+ * Check if extension context is valid
+ */
+function isContextValid() {
+  try {
+    return chrome.runtime && chrome.runtime.id;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
  * Schema Storage API
  */
 export const SchemaStorage = {
@@ -15,19 +26,29 @@ export const SchemaStorage = {
    * @returns {Promise<void>}
    */
   async save(schema) {
+    if (!isContextValid()) {
+      console.warn('[SchemaStorage] Extension context invalidated, skipping save');
+      return;
+    }
+
     const data = {
       schema,
       savedAt: new Date().toISOString()
     };
 
     return new Promise((resolve, reject) => {
-      chrome.storage.local.set({ [STORAGE_KEY]: data }, () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-        } else {
-          resolve();
-        }
-      });
+      try {
+        chrome.storage.local.set({ [STORAGE_KEY]: data }, () => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve();
+          }
+        });
+      } catch (e) {
+        console.warn('[SchemaStorage] Save error:', e.message);
+        resolve(); // Don't fail, just skip
+      }
     });
   },
 
@@ -36,15 +57,25 @@ export const SchemaStorage = {
    * @returns {Promise<Object|null>} Schema object or null if not found
    */
   async load() {
+    if (!isContextValid()) {
+      console.warn('[SchemaStorage] Extension context invalidated, returning null');
+      return null;
+    }
+
     return new Promise((resolve, reject) => {
-      chrome.storage.local.get([STORAGE_KEY], (result) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-        } else {
-          const data = result[STORAGE_KEY];
-          resolve(data?.schema || null);
-        }
-      });
+      try {
+        chrome.storage.local.get([STORAGE_KEY], (result) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            const data = result[STORAGE_KEY];
+            resolve(data?.schema || null);
+          }
+        });
+      } catch (e) {
+        console.warn('[SchemaStorage] Load error:', e.message);
+        resolve(null);
+      }
     });
   },
 
@@ -53,14 +84,24 @@ export const SchemaStorage = {
    * @returns {Promise<void>}
    */
   async clear() {
+    if (!isContextValid()) {
+      console.warn('[SchemaStorage] Extension context invalidated, skipping clear');
+      return;
+    }
+
     return new Promise((resolve, reject) => {
-      chrome.storage.local.remove([STORAGE_KEY], () => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-        } else {
-          resolve();
-        }
-      });
+      try {
+        chrome.storage.local.remove([STORAGE_KEY], () => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else {
+            resolve();
+          }
+        });
+      } catch (e) {
+        console.warn('[SchemaStorage] Clear error:', e.message);
+        resolve(); // Don't fail, just skip
+      }
     });
   },
 
@@ -78,25 +119,34 @@ export const SchemaStorage = {
    * @returns {Promise<Object|null>} Metadata or null
    */
   async getMetadata() {
+    if (!isContextValid()) {
+      return null;
+    }
+
     return new Promise((resolve, reject) => {
-      chrome.storage.local.get([STORAGE_KEY], (result) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-        } else {
-          const data = result[STORAGE_KEY];
-          if (!data) {
-            resolve(null);
+      try {
+        chrome.storage.local.get([STORAGE_KEY], (result) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
           } else {
-            resolve({
-              containerName: data.schema?.containerName,
-              containerId: data.schema?.containerId,
-              eventCount: data.schema?.events?.length || 0,
-              commonParameterCount: data.schema?.commonParameters?.length || 0,
-              savedAt: data.savedAt
-            });
+            const data = result[STORAGE_KEY];
+            if (!data) {
+              resolve(null);
+            } else {
+              resolve({
+                containerName: data.schema?.containerName,
+                containerId: data.schema?.containerId,
+                eventCount: data.schema?.events?.length || 0,
+                commonParameterCount: data.schema?.commonParameters?.length || 0,
+                savedAt: data.savedAt
+              });
+            }
           }
-        }
-      });
+        });
+      } catch (e) {
+        console.warn('[SchemaStorage] getMetadata error:', e.message);
+        resolve(null);
+      }
     });
   },
 
