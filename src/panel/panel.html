@@ -7,69 +7,150 @@
 </head>
 <body>
   <div class="container">
-    <!-- Toolbar -->
-    <div class="toolbar">
-      <div class="toolbar-left">
-        <button id="btn-clear" class="btn" title="Clear all">
-          <span class="icon">🗑️</span> Clear
-        </button>
-        <button id="btn-export" class="btn btn-primary" title="Export to CSV">
-          <span class="icon">📥</span> Export CSV
-        </button>
-      </div>
-      <div class="toolbar-center">
-        <input type="text" id="filter-input" placeholder="Filter events..." class="filter-input">
-        <select id="filter-event" class="filter-select">
-          <option value="">All Events</option>
-        </select>
-      </div>
-      <div class="toolbar-right">
-        <span id="request-count" class="count-badge">0 requests</span>
-        <label class="toggle">
-          <input type="checkbox" id="auto-scroll" checked>
-          <span>Auto-scroll</span>
-        </label>
+    <!-- Tab Navigation -->
+    <div class="tab-nav">
+      <button class="tab-btn active" data-tab="capture">Capture</button>
+      <button class="tab-btn" data-tab="schema">Schema</button>
+      <div class="tab-indicator" id="schema-indicator" style="display: none;">
+        <span class="indicator-dot"></span>
       </div>
     </div>
-    
-    <!-- Main Content -->
-    <div class="main-content">
-      <!-- Request List -->
-      <div class="request-list-container">
-        <table class="request-table">
-          <thead>
-            <tr>
-              <th class="col-status">Status</th>
-              <th class="col-time">Time</th>
-              <th class="col-event">Event</th>
-              <th class="col-measurement">Measurement ID</th>
-              <th class="col-page">Page</th>
-            </tr>
-          </thead>
-          <tbody id="request-list">
-            <!-- Requests will be inserted here -->
-          </tbody>
-        </table>
-        <div id="empty-state" class="empty-state">
-          <div class="empty-icon">📊</div>
-          <div class="empty-title">No GA4 requests captured yet</div>
-          <div class="empty-subtitle">Navigate to a page with GA4 tracking to see requests</div>
+
+    <!-- Capture Tab -->
+    <div class="tab-content active" id="tab-capture">
+      <!-- Toolbar -->
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <button id="btn-clear" class="btn" title="Clear all">
+            <span class="icon">&#128465;</span> Clear
+          </button>
+          <button id="btn-export" class="btn btn-primary" title="Export to CSV">
+            <span class="icon">&#128229;</span> Export CSV
+          </button>
+        </div>
+        <div class="toolbar-center">
+          <input type="text" id="filter-input" placeholder="Filter events..." class="filter-input">
+          <select id="filter-event" class="filter-select">
+            <option value="">All Events</option>
+          </select>
+        </div>
+        <div class="toolbar-right">
+          <span id="request-count" class="count-badge">0 requests</span>
+          <label class="toggle">
+            <input type="checkbox" id="auto-scroll" checked>
+            <span>Auto-scroll</span>
+          </label>
         </div>
       </div>
-      
-      <!-- Detail Panel -->
-      <div class="detail-panel" id="detail-panel">
-        <div class="detail-header">
-          <span id="detail-title">Request Details</span>
-          <button id="btn-close-detail" class="btn-close">×</button>
+
+      <!-- Main Content -->
+      <div class="main-content">
+        <!-- Request List -->
+        <div class="request-list-container">
+          <table class="request-table">
+            <thead>
+              <tr>
+                <th class="col-status">Status</th>
+                <th class="col-time">Time</th>
+                <th class="col-event">Event</th>
+                <th class="col-schema">Schema</th>
+                <th class="col-measurement">Measurement ID</th>
+                <th class="col-page">Page</th>
+              </tr>
+            </thead>
+            <tbody id="request-list">
+              <!-- Requests will be inserted here -->
+            </tbody>
+          </table>
+          <div id="empty-state" class="empty-state">
+            <div class="empty-icon">&#128202;</div>
+            <div class="empty-title">No GA4 requests captured yet</div>
+            <div class="empty-subtitle">Navigate to a page with GA4 tracking to see requests</div>
+          </div>
         </div>
-        <div class="detail-content" id="detail-content">
-          <!-- Request details will be inserted here -->
+
+        <!-- Detail Panel -->
+        <div class="detail-panel" id="detail-panel">
+          <div class="detail-header">
+            <span id="detail-title">Request Details</span>
+            <button id="btn-close-detail" class="btn-close">&times;</button>
+          </div>
+          <div class="detail-content" id="detail-content">
+            <!-- Request details will be inserted here -->
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Schema Tab -->
+    <div class="tab-content" id="tab-schema">
+      <!-- Schema Toolbar -->
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <button id="btn-upload-gtm" class="btn btn-primary" title="Upload GTM JSON">
+            <span class="icon">&#128228;</span> Upload GTM JSON
+          </button>
+          <button id="btn-clear-schema" class="btn" title="Clear Schema">
+            <span class="icon">&#128465;</span> Clear Schema
+          </button>
+          <input type="file" id="gtm-file-input" accept=".json" style="display: none;">
+        </div>
+        <div class="toolbar-right">
+          <span id="schema-info" class="count-badge">No schema loaded</span>
+        </div>
+      </div>
+
+      <!-- Schema Content -->
+      <div class="schema-content" id="schema-content">
+        <!-- Empty State -->
+        <div id="schema-empty-state" class="empty-state">
+          <div class="empty-icon">&#128203;</div>
+          <div class="empty-title">No GTM Schema Loaded</div>
+          <div class="empty-subtitle">Upload a GTM container JSON file to view and compare event schemas</div>
+        </div>
+
+        <!-- Schema View (hidden by default) -->
+        <div id="schema-view" class="schema-view" style="display: none;">
+          <!-- Schema Header -->
+          <div class="schema-header">
+            <div class="schema-header-info">
+              <h3 id="schema-container-name">Container Name</h3>
+              <span id="schema-container-id" class="schema-id">GTM-XXXXX</span>
+            </div>
+            <div class="schema-header-meta">
+              <span id="schema-event-count">0 events</span>
+            </div>
+          </div>
+
+          <!-- Common Parameters Section -->
+          <div class="schema-section" id="common-params-section">
+            <div class="schema-section-header" data-section="common-params">
+              <span class="section-icon">&#128203;</span>
+              <span class="section-title">Common Parameters (Event Settings)</span>
+              <span class="section-count" id="common-params-count">0</span>
+              <span class="section-toggle">&#9660;</span>
+            </div>
+            <div class="schema-section-content" id="common-params-list">
+              <!-- Common parameters will be inserted here -->
+            </div>
+          </div>
+
+          <!-- Events List Section -->
+          <div class="schema-section" id="events-section">
+            <div class="schema-section-header">
+              <span class="section-icon">&#127991;</span>
+              <span class="section-title">Events</span>
+              <span class="section-count" id="events-count">0</span>
+            </div>
+            <div class="schema-events-list" id="schema-events-list">
+              <!-- Events will be inserted here -->
+            </div>
+          </div>
         </div>
       </div>
     </div>
   </div>
-  
+
   <script type="module" src="panel.js"></script>
 </body>
 </html>

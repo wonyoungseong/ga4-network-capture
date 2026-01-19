@@ -13,31 +13,63 @@
       let queuedMessages = [];
       let panelWindow = null;
       let port = null;
+      let isContextValid = true;
+
+      /**
+       * Check if extension context is still valid
+       */
+      const checkContext = () => {
+        try {
+          return chrome.runtime && chrome.runtime.id;
+        } catch (e) {
+          return false;
+        }
+      };
 
       /**
        * Connect to service worker using tabId as port name (Omnibug style)
        */
       const connectPort = () => {
-        // Use tabId as port name - this is the key!
-        port = chrome.runtime.connect({
-          name: String(chrome.devtools.inspectedWindow.tabId)
-        });
+        // Check if context is still valid before connecting
+        if (!checkContext()) {
+          console.log('[GA4 Capture] Extension context invalidated, stopping reconnect');
+          isContextValid = false;
+          return;
+        }
 
-        port.onMessage.addListener((msg) => {
-          if (panelWindow && panelWindow.GA4Capture) {
-            panelWindow.GA4Capture.receive_message(msg);
-          } else {
-            // Queue messages until panel is ready
-            queuedMessages.push(msg);
-          }
-        });
+        try {
+          // Use tabId as port name - this is the key!
+          port = chrome.runtime.connect({
+            name: String(chrome.devtools.inspectedWindow.tabId)
+          });
 
-        // Auto-reconnect on disconnect (Omnibug keep-alive style)
-        port.onDisconnect.addListener(() => {
-          console.log('[GA4 Capture] Port disconnected, reconnecting...');
-          port = null;
-          setTimeout(connectPort, 100);
-        });
+          port.onMessage.addListener((msg) => {
+            if (panelWindow && panelWindow.GA4Capture) {
+              panelWindow.GA4Capture.receive_message(msg);
+            } else {
+              // Queue messages until panel is ready
+              queuedMessages.push(msg);
+            }
+          });
+
+          // Auto-reconnect on disconnect (Omnibug keep-alive style)
+          port.onDisconnect.addListener(() => {
+            const lastError = chrome.runtime.lastError;
+            console.log('[GA4 Capture] Port disconnected:', lastError?.message || 'unknown');
+            port = null;
+
+            // Only reconnect if context is still valid
+            if (checkContext()) {
+              setTimeout(connectPort, 1000);
+            } else {
+              isContextValid = false;
+              console.log('[GA4 Capture] Extension context invalidated');
+            }
+          });
+        } catch (e) {
+          console.error('[GA4 Capture] Connection error:', e.message);
+          isContextValid = false;
+        }
       };
 
       // Connect immediately when panel is created
@@ -60,8 +92,12 @@
         // Inject send_message function into panel
         if (panelWindow.GA4Capture) {
           panelWindow.GA4Capture.send_message = (...data) => {
-            if (port && port.postMessage) {
-              port.postMessage(data);
+            try {
+              if (port && port.postMessage && isContextValid) {
+                port.postMessage(data);
+              }
+            } catch (e) {
+              console.error('[GA4 Capture] Send message error:', e.message);
             }
           };
         }
