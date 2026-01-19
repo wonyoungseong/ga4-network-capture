@@ -20,8 +20,9 @@ const GA4_PATTERN = /https?:\/\/(?!.*(?:clarity\.ms|transcend\.io))[^/]+\/(g|j)\
 // Storage for captured requests per tab
 const capturedRequests = new Map();
 
-// Connection to DevTools panels
-const devToolsConnections = new Map();
+// Connection to DevTools panels - using Object with tabId as key (Omnibug style)
+// Port name = tabId, so tabs[port.name] = tabs[tabId]
+const tabs = {};
 
 console.log('[GA4 Capture] Service worker loading... timestamp:', Date.now());
 
@@ -45,9 +46,19 @@ chrome.webRequest.onErrorOccurred.addListener(
 
 console.log('[GA4 Capture] webRequest listeners registered, timestamp:', Date.now());
 
+// Ensure service worker starts on Chrome startup
+chrome.runtime.onStartup.addListener(() => {
+  console.log('[GA4 Capture] Chrome started - service worker activated');
+});
+
+// Ensure service worker starts when extension is installed/updated
+chrome.runtime.onInstalled.addListener((details) => {
+  console.log('[GA4 Capture] Extension installed/updated:', details.reason);
+});
+
 // Keep service worker alive by responding to alarms
-chrome.alarms?.create('keepAlive', { periodInMinutes: 0.5 });
-chrome.alarms?.onAlarm.addListener((alarm) => {
+chrome.alarms.create('keepAlive', { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'keepAlive') {
     console.log('[GA4 Capture] Keep-alive ping');
   }
@@ -171,91 +182,96 @@ function handleError(details) {
 }
 
 /**
+ * Check if tab has DevTools panel open (Omnibug style)
+ */
+function tabHasDevToolsOpen(tabId) {
+  return (tabId !== -1 && tabId in tabs);
+}
+
+/**
  * Send message to DevTools panel (with error handling)
  */
 function notifyDevTools(tabId, message) {
-  const port = devToolsConnections.get(tabId);
-  if (port) {
+  if (tabHasDevToolsOpen(tabId)) {
     try {
-      port.postMessage(message);
+      tabs[tabId].postMessage(message);
     } catch (e) {
       console.error('[GA4 Capture] Failed to notify DevTools:', e.message);
       // Remove invalid connection
-      devToolsConnections.delete(tabId);
+      delete tabs[tabId];
     }
   }
 }
 
 /**
- * Handle connections from DevTools panel (Omnibug style keep-alive)
+ * Handle connections from DevTools panel (Omnibug style)
+ * Port name = tabId (e.g., "123")
  */
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== 'ga4-capture-panel') return;
-  
-  console.log(`[GA4 Capture] Port connected`);
-  
+  const tabId = port.name;
+
+  // Only accept connections from devtools panels (numeric tab IDs)
+  if (!/^\d+$/.test(tabId)) {
+    console.log(`[GA4 Capture] Ignoring non-devtools port: ${port.name}`);
+    return;
+  }
+
+  console.log(`[GA4 Capture] DevTools panel connected for tab ${tabId}`);
+
+  // Store connection using tabId as key (Omnibug style)
+  tabs[tabId] = port;
+
   // Keep-alive timer (Omnibug style - 250 seconds)
   const forceReconnect = () => {
-    console.log('[GA4 Capture] Forcing reconnect to stay alive');
-    if (port._timer) {
-      clearTimeout(port._timer);
-      delete port._timer;
-    }
+    console.log(`[GA4 Capture] Forcing reconnect for tab ${tabId}`);
+    deleteTimer(port);
     port.disconnect();
   };
-  
+
+  const deleteTimer = (p) => {
+    if (p._timer) {
+      clearTimeout(p._timer);
+      delete p._timer;
+    }
+    delete tabs[tabId];
+  };
+
   port._timer = setTimeout(forceReconnect, 250000);
-  
-  port.onMessage.addListener((msg) => {
-    if (msg.type === 'INIT') {
-      // Store connection with the tab ID from the message
-      devToolsConnections.set(msg.tabId, port);
-      
-      // Reset keep-alive timer
-      if (port._timer) clearTimeout(port._timer);
-      port._timer = setTimeout(forceReconnect, 250000);
-      
-      // Send existing requests for this tab
-      const existing = capturedRequests.get(msg.tabId) || [];
-      port.postMessage({
-        type: 'INIT_DATA',
-        requests: existing
-      });
-    }
-    
-    if (msg.type === 'CLEAR') {
-      capturedRequests.set(msg.tabId, []);
-    }
-    
-    if (msg.type === 'GET_REQUESTS') {
-      const requests = capturedRequests.get(msg.tabId) || [];
-      port.postMessage({
-        type: 'ALL_REQUESTS',
-        requests
-      });
-    }
-    
-    if (msg.type === 'PING') {
-      // Keep-alive ping - reset timer
-      if (port._timer) clearTimeout(port._timer);
-      port._timer = setTimeout(forceReconnect, 250000);
-    }
-  });
-  
-  port.onDisconnect.addListener(() => {
-    console.log('[GA4 Capture] Port disconnected');
-    if (port._timer) {
-      clearTimeout(port._timer);
-      delete port._timer;
-    }
-    
-    // Find and remove the disconnected port
-    for (const [tabId, p] of devToolsConnections) {
-      if (p === port) {
-        devToolsConnections.delete(tabId);
-        break;
+
+  // Send existing requests for this tab immediately
+  const existing = capturedRequests.get(parseInt(tabId)) || [];
+  if (existing.length > 0) {
+    port.postMessage({
+      type: 'INIT_DATA',
+      requests: existing
+    });
+  }
+
+  port.onMessage.addListener((messages) => {
+    // Reset keep-alive timer on any message
+    if (port._timer) clearTimeout(port._timer);
+    port._timer = setTimeout(forceReconnect, 250000);
+
+    // Handle messages (can be array or single message)
+    const msgArray = Array.isArray(messages) ? messages : [messages];
+    msgArray.forEach((msg) => {
+      if (msg.type === 'CLEAR') {
+        capturedRequests.set(parseInt(tabId), []);
       }
-    }
+
+      if (msg.type === 'GET_REQUESTS') {
+        const requests = capturedRequests.get(parseInt(tabId)) || [];
+        port.postMessage({
+          type: 'ALL_REQUESTS',
+          requests
+        });
+      }
+    });
+  });
+
+  port.onDisconnect.addListener(() => {
+    console.log(`[GA4 Capture] DevTools panel disconnected for tab ${tabId}`);
+    deleteTimer(port);
   });
 });
 
@@ -264,25 +280,22 @@ chrome.runtime.onConnect.addListener((port) => {
  */
 chrome.tabs.onRemoved.addListener((tabId) => {
   capturedRequests.delete(tabId);
-  devToolsConnections.delete(tabId);
+  delete tabs[tabId];
 });
 
 /**
- * Handle navigation (clear requests on new page load)
+ * Handle navigation (notify panel on new page load)
  */
 chrome.webNavigation.onCommitted.addListener((details) => {
   const { tabId, frameId, url } = details;
-  
-  // Only top-level frame
-  if (frameId !== 0) return;
-  
-  const port = devToolsConnections.get(tabId);
-  if (port) {
-    port.postMessage({
-      type: 'NAVIGATION',
-      url
-    });
-  }
+
+  // Only top-level frame and only if panel is open
+  if (frameId !== 0 || !tabHasDevToolsOpen(tabId)) return;
+
+  notifyDevTools(tabId, {
+    type: 'NAVIGATION',
+    url
+  });
 });
 
 console.log('[GA4 Capture] Service worker ready');

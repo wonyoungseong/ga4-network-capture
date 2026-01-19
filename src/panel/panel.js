@@ -1,5 +1,6 @@
 /**
  * GA4 Capture - DevTools Panel
+ * Based on Omnibug's approach for reliable message passing
  */
 
 import { parseGA4Request, flattenForCSV, GA4_PARAMS, PARAM_GROUPS } from '../utils/ga4-parser.js';
@@ -8,7 +9,6 @@ import { toCSV, downloadCSV, generateFilename } from '../utils/csv-export.js';
 // State
 let requests = [];
 let selectedRequest = null;
-let port = null;
 let eventTypes = new Set();
 
 // DOM Elements
@@ -31,128 +31,72 @@ const elements = {
  * Initialize panel
  */
 function init() {
-  // Connect to background service worker
-  connectToBackground();
-  
   // Setup event listeners
   setupEventListeners();
-  
-  // Keep-alive ping every 30 seconds
-  setInterval(() => {
-    sendPortMessage({ type: 'PING' });
-  }, 30000);
+
+  console.log('[GA4 Capture] Panel initialized, waiting for messages from devtools.js');
 }
 
 /**
- * Connect to background service worker
- * With robust error handling for context invalidation
+ * Receive message from devtools.js (Omnibug style)
+ * This is called by devtools.js which handles the port connection
  */
-function connectToBackground() {
+function receive_message(message) {
+  console.log('[GA4 Capture] Received message:', message.type);
+
   try {
-    // Check if extension context is still valid
-    if (!chrome.runtime?.id) {
-      console.error('[GA4 Capture] Extension context invalidated. Please reload the extension.');
-      showConnectionError();
-      return;
-    }
-    
-    port = chrome.runtime.connect({ name: 'ga4-capture-panel' });
-    
-    port.onMessage.addListener((msg) => {
-      try {
-        switch (msg.type) {
-          case 'INIT_DATA':
-            requests = msg.requests || [];
-            renderRequests();
-            break;
-            
-          case 'NEW_REQUEST':
-            addRequest(msg.request);
-            break;
-            
-          case 'REQUEST_COMPLETED':
-            updateRequestStatus(msg.requestId, msg.status, msg.statusCode);
-            break;
-            
-          case 'REQUEST_ERROR':
-            updateRequestError(msg.requestId, msg.error);
-            break;
-            
-          case 'NAVIGATION':
-            // Optionally clear on navigation
-            // requests = [];
-            // renderRequests();
-            break;
-            
-          case 'ALL_REQUESTS':
-            requests = msg.requests || [];
-            renderRequests();
-            break;
-        }
-      } catch (e) {
-        console.error('[GA4 Capture] Error handling message:', e);
-      }
-    });
-    
-    port.onDisconnect.addListener(() => {
-      const error = chrome.runtime.lastError;
-      console.log('[GA4 Capture] Disconnected:', error?.message || 'unknown reason');
-      
-      port = null;
-      
-      // Check if context is still valid before reconnecting
-      if (chrome.runtime?.id) {
-        setTimeout(connectToBackground, 1000);
-      } else {
-        showConnectionError();
-      }
-    });
-    
-    // Send init message with current tab ID
-    port.postMessage({
-      type: 'INIT',
-      tabId: chrome.devtools.inspectedWindow.tabId
-    });
-    
-  } catch (e) {
-    console.error('[GA4 Capture] Connection error:', e);
-    
-    // Retry if context is still valid
-    if (chrome.runtime?.id) {
-      setTimeout(connectToBackground, 2000);
-    } else {
-      showConnectionError();
-    }
-  }
-}
+    switch (message.type) {
+      case 'INIT_DATA':
+        requests = message.requests || [];
+        renderRequests();
+        break;
 
-/**
- * Show connection error in UI
- */
-function showConnectionError() {
-  const emptyState = document.getElementById('empty-state');
-  if (emptyState) {
-    emptyState.innerHTML = `
-      <div class="empty-icon">⚠️</div>
-      <div class="empty-title">Extension context invalidated</div>
-      <div class="empty-subtitle">Please close and reopen DevTools, or reload the extension</div>
-    `;
-    emptyState.classList.remove('hidden');
-  }
-}
+      case 'NEW_REQUEST':
+        addRequest(message.request);
+        break;
 
-/**
- * Safe port message sender
- */
-function sendPortMessage(message) {
-  try {
-    if (port && chrome.runtime?.id) {
-      port.postMessage(message);
+      case 'REQUEST_COMPLETED':
+        updateRequestStatus(message.requestId, message.status, message.statusCode);
+        break;
+
+      case 'REQUEST_ERROR':
+        updateRequestError(message.requestId, message.error);
+        break;
+
+      case 'NAVIGATION':
+        // Optionally clear on navigation
+        // requests = [];
+        // renderRequests();
+        break;
+
+      case 'ALL_REQUESTS':
+        requests = message.requests || [];
+        renderRequests();
+        break;
+
+      default:
+        console.log('[GA4 Capture] Unknown message type:', message.type);
     }
   } catch (e) {
-    console.error('[GA4 Capture] Failed to send message:', e);
+    console.error('[GA4 Capture] Error handling message:', e);
   }
 }
+
+/**
+ * Send message to service worker (injected by devtools.js)
+ */
+function send_message(...data) {
+  // This function is overwritten by devtools.js
+  console.log('[GA4 Capture] send_message called but not yet connected');
+}
+
+/**
+ * Expose GA4Capture object to window for devtools.js access
+ */
+window.GA4Capture = {
+  receive_message,
+  send_message
+};
 
 /**
  * Setup event listeners
@@ -166,11 +110,11 @@ function setupEventListeners() {
     renderRequests();
     hideDetailPanel();
     updateEventFilter();
-    
-    sendPortMessage({
-      type: 'CLEAR',
-      tabId: chrome.devtools.inspectedWindow.tabId
-    });
+
+    // Send clear message to service worker via devtools.js
+    if (window.GA4Capture.send_message) {
+      window.GA4Capture.send_message({ type: 'CLEAR' });
+    }
   });
   
   // Export button
