@@ -31,12 +31,82 @@ let currentParamSettings = {}; // { _common: {...}, _items: {...}, eventName: {.
 const visits = new Map(); // visitId -> { screenshotId, url, timestamp, blobUrl, hasScreenshot }
 let currentVisitId = null;
 
+// ===== Item Funnel Tracking State =====
+
+// Default ecommerce funnel steps
+const DEFAULT_ECOMMERCE_STEPS = [
+  {
+    id: 'step_1',
+    eventName: 'select_item',
+    label: 'select_item',
+    order: 1,
+    splitBy: null
+  },
+  {
+    id: 'step_2',
+    eventName: 'view_item',
+    label: 'view_item',
+    order: 2,
+    splitBy: null
+  },
+  {
+    id: 'step_3',
+    eventName: 'add_to_cart',
+    label: 'add_to_cart',
+    order: 3,
+    splitBy: null
+  },
+  {
+    id: 'step_4',
+    eventName: 'begin_checkout',
+    label: 'begin_checkout',
+    order: 4,
+    splitBy: {
+      enabled: true,
+      paramName: 'event_action',
+      values: ['begin_checkout1', 'begin_checkout2', 'begin_checkout3', 'begin_checkout4']
+    }
+  },
+  {
+    id: 'step_5',
+    eventName: 'purchase',
+    label: 'purchase',
+    order: 5,
+    splitBy: null
+  }
+];
+
+// Standard GA4 ecommerce events for GTM schema detection
+const ECOMMERCE_EVENTS = [
+  'select_item', 'view_item', 'add_to_cart', 'remove_from_cart',
+  'view_cart', 'begin_checkout', 'add_shipping_info', 'add_payment_info', 'purchase'
+];
+
+// Funnel configuration
+let funnelConfig = {
+  name: 'ecommerce',
+  steps: JSON.parse(JSON.stringify(DEFAULT_ECOMMERCE_STEPS)),
+  source: 'default' // 'default' | 'gtm_schema' | 'custom'
+};
+
+// Item tracker - tracks items through funnel events
+const itemTracker = {
+  items: {},     // { item_id: { firstSeen, itemName, events: [] } }
+  events: [],    // All ecommerce events list
+  clientId: '',
+  sessionId: ''
+};
+
+// Current active funnel sub-tab
+let activeFunnelTab = 'flow';
+
 // DOM Elements
 const elements = {
   // Tab navigation
   tabBtns: document.querySelectorAll('.tab-btn'),
   tabCapture: document.getElementById('tab-capture'),
   tabSchema: document.getElementById('tab-schema'),
+  tabFunnel: document.getElementById('tab-funnel'),
   schemaIndicator: document.getElementById('schema-indicator'),
 
   // Capture tab elements
@@ -80,7 +150,41 @@ const elements = {
   commonParamsCount: document.getElementById('common-params-count'),
   commonParamsList: document.getElementById('common-params-list'),
   eventsCount: document.getElementById('events-count'),
-  schemaEventsList: document.getElementById('schema-events-list')
+  schemaEventsList: document.getElementById('schema-events-list'),
+
+  // Funnel tab elements
+  funnelTabBtns: document.querySelectorAll('.funnel-tab-btn'),
+  funnelStats: document.getElementById('funnel-stats'),
+  btnFunnelSettings: document.getElementById('btn-funnel-settings'),
+
+  // Funnel sub-tabs
+  funnelTabFlow: document.getElementById('funnel-tab-flow'),
+  funnelTabItems: document.getElementById('funnel-tab-items'),
+  funnelTabDiff: document.getElementById('funnel-tab-diff'),
+
+  // Funnel flow view
+  funnelFlowEmpty: document.getElementById('funnel-flow-empty'),
+  funnelFlowContent: document.getElementById('funnel-flow-content'),
+  funnelMatrixHead: document.getElementById('funnel-matrix-head'),
+  funnelMatrixBody: document.getElementById('funnel-matrix-body'),
+
+  // Funnel items view
+  funnelItemsEmpty: document.getElementById('funnel-items-empty'),
+  funnelItemsContent: document.getElementById('funnel-items-content'),
+
+  // Funnel diff view
+  diffItemSearch: document.getElementById('diff-item-search'),
+  diffItemSelect: document.getElementById('diff-item-select'),
+  funnelDiffEmpty: document.getElementById('funnel-diff-empty'),
+  funnelDiffContent: document.getElementById('funnel-diff-content'),
+
+  // Funnel settings modal
+  funnelSettingsModal: document.getElementById('funnel-settings-modal'),
+  funnelSettingsClose: document.getElementById('funnel-settings-close'),
+  funnelStepsList: document.getElementById('funnel-steps-list'),
+  btnAddStep: document.getElementById('btn-add-step'),
+  btnResetFunnel: document.getElementById('btn-reset-funnel'),
+  btnSaveFunnel: document.getElementById('btn-save-funnel')
 };
 
 /**
@@ -94,6 +198,7 @@ async function init() {
   setupPanelResizer();
   setupExportDropdown();
   setupScreenshotModal();
+  setupFunnelListeners();
 
   // Initialize screenshot database
   try {
@@ -108,6 +213,9 @@ async function init() {
 
   // Load saved param settings
   await loadParamSettings();
+
+  // Load saved funnel config
+  loadFunnelConfig();
 
   console.log('[GA4 Capture] Panel initialized, waiting for messages from devtools.js');
 }
@@ -192,6 +300,12 @@ function switchTab(tabId) {
   // Update tab content
   elements.tabCapture.classList.toggle('active', tabId === 'capture');
   elements.tabSchema.classList.toggle('active', tabId === 'schema');
+  elements.tabFunnel.classList.toggle('active', tabId === 'funnel');
+
+  // Re-render funnel view when switching to funnel tab
+  if (tabId === 'funnel') {
+    renderCurrentFunnelView();
+  }
 }
 
 /**
@@ -548,6 +662,13 @@ function receive_message(message) {
     switch (message.type) {
       case 'INIT_DATA':
         requests = message.requests || [];
+        // Parse and track items for existing requests
+        requests.forEach(request => {
+          if (!request.parsed) {
+            request.parsed = parseGA4Request(request.url, request.postData);
+          }
+          trackItemsFromRequest(request);
+        });
         renderRequests();
         break;
 
@@ -591,6 +712,14 @@ function receive_message(message) {
 
       case 'ALL_REQUESTS':
         requests = message.requests || [];
+        // Parse and track items for all requests
+        clearItemTracker();
+        requests.forEach(request => {
+          if (!request.parsed) {
+            request.parsed = parseGA4Request(request.url, request.postData);
+          }
+          trackItemsFromRequest(request);
+        });
         renderRequests();
         break;
 
@@ -644,9 +773,22 @@ function setupEventListeners() {
       console.error('[GA4 Capture] Failed to clear screenshots:', error);
     }
 
+    // Clear item tracker for funnel tab
+    clearItemTracker();
+
+    // Clear diff search field
+    if (elements.diffItemSearch) {
+      elements.diffItemSearch.value = '';
+    }
+
     renderRequests();
     hideDetailPanel();
     updateEventFilter();
+
+    // Update funnel view if it's the active tab
+    if (elements.tabFunnel.classList.contains('active')) {
+      renderCurrentFunnelView();
+    }
 
     // Send clear message to service worker via devtools.js
     if (window.GA4Capture.send_message) {
@@ -677,6 +819,9 @@ function addRequest(request) {
   });
   updateEventFilter();
 
+  // Track items for funnel
+  trackItemsFromRequest(request);
+
   requests.push(request);
 
   // Render the new row
@@ -689,6 +834,11 @@ function addRequest(request) {
     if (elements.autoScroll.checked) {
       row.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
+  }
+
+  // Update funnel view if it's the active tab
+  if (elements.tabFunnel.classList.contains('active')) {
+    renderCurrentFunnelView();
   }
 }
 
@@ -1385,23 +1535,13 @@ function analyzeItems(itemsSchema, products, paramSettings = {}) {
     let productCollected = 0;
 
     itemsSchema.forEach(schemaProp => {
-      const prFieldName = ITEMS_TO_PR_MAP[schemaProp];
-      let found = false;
-      let foundValue = null;
-
-      if (prFieldName && product[prFieldName] !== undefined) {
-        found = true;
-        foundValue = product[prFieldName];
-      }
-      if (!found && product[schemaProp] !== undefined) {
-        found = true;
-        foundValue = product[schemaProp];
-      }
+      // Use helper function that handles array mappings (e.g., index -> Position or List Position)
+      const foundValue = getProductFieldValue(product, schemaProp);
 
       // Get saved status for this item property (stored in _items scope by property name)
       const savedStatus = paramSettings[schemaProp]?.status || null;
 
-      if (found && foundValue !== null && foundValue !== undefined && foundValue !== '') {
+      if (foundValue !== undefined && foundValue !== null && foundValue !== '') {
         props.push({ name: schemaProp, value: foundValue, status: 'present', paramStatus: savedStatus });
         productCollected++;
       } else {
@@ -1663,6 +1803,7 @@ function isUserScopeParam(name) {
 /**
  * Map between items schema property names and pr[n] field names
  * These match the field names from parseCompressedProduct in ga4-parser.js
+ * Array values mean multiple possible field names to check
  */
 const ITEMS_TO_PR_MAP = {
   'item_id': 'ID',
@@ -1677,12 +1818,37 @@ const ITEMS_TO_PR_MAP = {
   'price': 'Price',
   'quantity': 'Quantity',
   'coupon': 'Coupon Code',
-  'index': 'Position',
+  'index': ['Position', 'List Position'],  // ps -> Position, lp -> List Position
   'discount': 'Discount',
   'affiliation': 'Affiliation',
   'item_list_name': 'List Name',
   'item_list_id': 'List ID'
 };
+
+/**
+ * Get product field value using ITEMS_TO_PR_MAP (handles array mappings)
+ */
+function getProductFieldValue(product, schemaProp) {
+  const mapping = ITEMS_TO_PR_MAP[schemaProp];
+
+  if (Array.isArray(mapping)) {
+    // Check each possible field name
+    for (const fieldName of mapping) {
+      if (product[fieldName] !== undefined) {
+        return product[fieldName];
+      }
+    }
+  } else if (mapping && product[mapping] !== undefined) {
+    return product[mapping];
+  }
+
+  // Also check direct schema property name
+  if (product[schemaProp] !== undefined) {
+    return product[schemaProp];
+  }
+
+  return undefined;
+}
 
 /**
  * Render items comparison HTML
@@ -1709,40 +1875,11 @@ function renderItemsComparisonHTML(itemsSchema, products) {
       const presentProps = [];
       const missingProps = [];
 
-      // Check each schema property
+      // Check each schema property using helper function
       itemsSchema.forEach(schemaProp => {
-        const prFieldName = ITEMS_TO_PR_MAP[schemaProp];
-        let found = false;
-        let foundValue = null;
+        const foundValue = getProductFieldValue(product, schemaProp);
 
-        if (prFieldName) {
-          // Look for simple field name in product data (e.g., 'Category', 'Name')
-          if (product[prFieldName] !== undefined) {
-            found = true;
-            foundValue = product[prFieldName];
-          }
-        }
-
-        // Also check for custom properties (not in standard mapping)
-        if (!found) {
-          // Check direct schema property name
-          if (product[schemaProp] !== undefined) {
-            found = true;
-            foundValue = product[schemaProp];
-          }
-          // Check if there's a matching field in product (fuzzy match)
-          if (!found) {
-            const searchKey = schemaProp.toLowerCase().replace('item_', '');
-            Object.keys(product).forEach(key => {
-              if (key.toLowerCase() === searchKey || key.toLowerCase().includes(searchKey)) {
-                found = true;
-                foundValue = product[key];
-              }
-            });
-          }
-        }
-
-        if (found) {
+        if (foundValue !== undefined && foundValue !== null && foundValue !== '') {
           presentProps.push({ name: schemaProp, value: foundValue });
         } else {
           missingProps.push({ name: schemaProp });
@@ -2043,6 +2180,37 @@ function updateUI() {
 }
 
 /**
+ * Extract site_name and site_country from captured requests
+ * @returns {Object} { siteName, siteCountry }
+ */
+function extractSiteInfoFromRequests() {
+  let siteName = '';
+  let siteCountry = '';
+
+  for (const request of requests) {
+    if (!request.parsed) continue;
+
+    for (const event of request.parsed.events) {
+      if (event.params) {
+        // Check for site_name
+        if (!siteName && event.params.site_name) {
+          siteName = event.params.site_name.value || event.params.site_name;
+        }
+        // Check for site_country
+        if (!siteCountry && event.params.site_country) {
+          siteCountry = event.params.site_country.value || event.params.site_country;
+        }
+        // Stop if both found
+        if (siteName && siteCountry) break;
+      }
+    }
+    if (siteName && siteCountry) break;
+  }
+
+  return { siteName, siteCountry };
+}
+
+/**
  * Export to Excel with event-based sheets (legacy function)
  */
 function exportToExcel() {
@@ -2059,9 +2227,12 @@ function exportToExcel() {
   });
 
   try {
+    // Extract site info from captured data
+    const { siteName, siteCountry } = extractSiteInfoFromRequests();
+
     // Generate Excel file with current schema
     const blob = generateExcel(requests, currentSchema);
-    const filename = generateExcelFilename('ga4-capture');
+    const filename = generateExcelFilename(siteName, siteCountry);
     downloadExcel(blob, filename);
   } catch (error) {
     console.error('[GA4 Capture] Excel export error:', error);
@@ -2126,6 +2297,894 @@ async function exportAsZipFile() {
   } catch (error) {
     console.error('[GA4 Capture] ZIP export error:', error);
     alert('Error exporting to ZIP: ' + error.message);
+  }
+}
+
+// ===== Item Funnel Tracking Functions =====
+
+/**
+ * Setup funnel-related event listeners
+ */
+function setupFunnelListeners() {
+  // Funnel sub-tab buttons
+  elements.funnelTabBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      const tabId = btn.dataset.funnelTab;
+      switchFunnelTab(tabId);
+    });
+  });
+
+  // Funnel settings button
+  elements.btnFunnelSettings.addEventListener('click', () => {
+    openFunnelSettingsModal();
+  });
+
+  // Funnel settings modal close
+  elements.funnelSettingsClose.addEventListener('click', () => {
+    closeFunnelSettingsModal();
+  });
+
+  // Click outside modal to close
+  elements.funnelSettingsModal.addEventListener('click', (e) => {
+    if (e.target === elements.funnelSettingsModal) {
+      closeFunnelSettingsModal();
+    }
+  });
+
+  // Add step button
+  elements.btnAddStep.addEventListener('click', () => {
+    addFunnelStep();
+    renderFunnelSettingsModal();
+  });
+
+  // Reset funnel button
+  elements.btnResetFunnel.addEventListener('click', () => {
+    resetFunnelConfig();
+    renderFunnelSettingsModal();
+  });
+
+  // Save funnel button
+  elements.btnSaveFunnel.addEventListener('click', () => {
+    saveFunnelConfigFromModal();
+    closeFunnelSettingsModal();
+    renderCurrentFunnelView();
+  });
+
+  // Diff item search
+  elements.diffItemSearch.addEventListener('input', () => {
+    updateDiffItemSelect();
+  });
+
+  // Diff item select
+  elements.diffItemSelect.addEventListener('change', () => {
+    renderFunnelDiffView();
+  });
+}
+
+/**
+ * Switch funnel sub-tabs
+ */
+function switchFunnelTab(tabId) {
+  activeFunnelTab = tabId;
+
+  // Update tab buttons
+  elements.funnelTabBtns.forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.funnelTab === tabId);
+  });
+
+  // Update tab panels
+  elements.funnelTabFlow.classList.toggle('active', tabId === 'flow');
+  elements.funnelTabItems.classList.toggle('active', tabId === 'items');
+  elements.funnelTabDiff.classList.toggle('active', tabId === 'diff');
+
+  // Render the active view
+  renderCurrentFunnelView();
+}
+
+/**
+ * Load funnel config from localStorage
+ */
+function loadFunnelConfig() {
+  const saved = localStorage.getItem('ga4_funnel_config');
+  if (saved) {
+    try {
+      funnelConfig = JSON.parse(saved);
+      funnelConfig.source = 'custom';
+      console.log('[GA4 Capture] Funnel config loaded from storage');
+    } catch (e) {
+      console.error('[GA4 Capture] Failed to load funnel config:', e);
+      resetFunnelConfig();
+    }
+  }
+}
+
+/**
+ * Save funnel config to localStorage
+ */
+function saveFunnelConfig() {
+  localStorage.setItem('ga4_funnel_config', JSON.stringify(funnelConfig));
+}
+
+/**
+ * Reset funnel config to defaults
+ */
+function resetFunnelConfig() {
+  funnelConfig = {
+    name: 'ecommerce',
+    steps: JSON.parse(JSON.stringify(DEFAULT_ECOMMERCE_STEPS)),
+    source: 'default'
+  };
+  localStorage.removeItem('ga4_funnel_config');
+}
+
+/**
+ * Add a new funnel step
+ */
+function addFunnelStep(eventName = '', order = null) {
+  const newStep = {
+    id: `step_${Date.now()}`,
+    eventName: eventName,
+    label: eventName,
+    order: order || funnelConfig.steps.length + 1,
+    splitBy: null
+  };
+  funnelConfig.steps.push(newStep);
+}
+
+/**
+ * Remove a funnel step
+ */
+function removeFunnelStep(stepId) {
+  funnelConfig.steps = funnelConfig.steps.filter(s => s.id !== stepId);
+  // Reorder
+  funnelConfig.steps.forEach((s, i) => s.order = i + 1);
+}
+
+/**
+ * Get funnel columns for display (including split columns)
+ */
+function getFunnelColumns() {
+  const columns = [];
+  funnelConfig.steps.forEach(step => {
+    if (step.splitBy?.enabled && step.splitBy.values?.length > 0) {
+      // Split into multiple columns for each value
+      step.splitBy.values.forEach(val => {
+        columns.push({
+          key: val,
+          label: val,
+          eventName: step.eventName,
+          paramName: step.splitBy.paramName,
+          paramValue: val
+        });
+      });
+      // Also add a fallback column for events without the split param or with unknown values
+      columns.push({
+        key: step.eventName,
+        label: `${step.eventName} (기타)`,
+        eventName: step.eventName,
+        paramName: step.splitBy.paramName,
+        paramValue: null,  // null means "any other value"
+        isFallback: true
+      });
+    } else {
+      // Single column
+      columns.push({
+        key: step.eventName,
+        label: step.label || step.eventName,
+        eventName: step.eventName,
+        paramName: null,
+        paramValue: null
+      });
+    }
+  });
+  return columns;
+}
+
+/**
+ * Get funnel event names
+ */
+function getFunnelEventNames() {
+  return [...new Set(funnelConfig.steps.map(s => s.eventName))];
+}
+
+/**
+ * Get column key for an event (handles splitBy)
+ */
+function getColumnKey(eventName, eventParams) {
+  const step = funnelConfig.steps.find(s => s.eventName === eventName);
+  if (!step) return eventName;
+
+  if (step.splitBy?.enabled && step.splitBy.paramName) {
+    // Look for the split parameter value
+    // eventParams structure: { paramName: { value: '...', type: '...' } }
+    const paramData = eventParams?.[step.splitBy.paramName];
+    const paramValue = paramData?.value !== undefined ? paramData.value : paramData;
+
+    console.log(`[GA4 Capture] getColumnKey: event=${eventName}, paramName=${step.splitBy.paramName}, paramValue=${paramValue}, allowedValues=${step.splitBy.values.join(',')}`);
+
+    if (paramValue && step.splitBy.values.includes(paramValue)) {
+      return paramValue;
+    }
+    // If splitBy is enabled but value not in list, return eventName (will match fallback column)
+  }
+  return eventName;
+}
+
+/**
+ * Track items from a request
+ */
+function trackItemsFromRequest(request) {
+  if (!request.parsed) return;
+
+  const parsed = request.parsed;
+  const products = parsed.products || {};
+  const funnelEvents = getFunnelEventNames();
+
+  // Process each event in the request
+  parsed.events.forEach(event => {
+    // Only track funnel events
+    if (!funnelEvents.includes(event.name)) return;
+    // Only track events with products
+    if (Object.keys(products).length === 0) return;
+
+    const columnKey = getColumnKey(event.name, event.params);
+
+    // Track each product
+    Object.values(products).forEach(product => {
+      const itemId = product.ID || product.id;
+      if (!itemId) return;
+
+      // Initialize item if not exists
+      if (!itemTracker.items[itemId]) {
+        itemTracker.items[itemId] = {
+          firstSeen: Date.now(),
+          itemName: product.Name || product.nm || '',
+          events: []
+        };
+      }
+
+      // Add event to item
+      itemTracker.items[itemId].events.push({
+        eventName: event.name,
+        columnKey: columnKey,
+        eventAction: event.params?.event_action?.value || event.params?.event_action || '',
+        pageLocation: parsed.common.dl || '',
+        timestamp: Date.parse(request.timestamp) || Date.now(),
+        itemData: { ...product }
+      });
+    });
+
+    // Track in global events list
+    itemTracker.events.push({
+      eventName: event.name,
+      columnKey: columnKey,
+      timestamp: Date.parse(request.timestamp) || Date.now(),
+      products: { ...products }
+    });
+  });
+
+  // Update stats
+  updateFunnelStats();
+}
+
+/**
+ * Clear item tracker
+ */
+function clearItemTracker() {
+  itemTracker.items = {};
+  itemTracker.events = [];
+  itemTracker.clientId = '';
+  itemTracker.sessionId = '';
+  updateFunnelStats();
+}
+
+/**
+ * Update funnel stats display
+ */
+function updateFunnelStats() {
+  const itemCount = Object.keys(itemTracker.items).length;
+  const eventCount = itemTracker.events.length;
+  elements.funnelStats.textContent = `아이템: ${itemCount}개 | 이벤트: ${eventCount}건`;
+}
+
+/**
+ * Render current funnel view
+ */
+function renderCurrentFunnelView() {
+  updateFunnelStats();
+  updateDiffItemSelect();
+
+  switch (activeFunnelTab) {
+    case 'flow':
+      renderFunnelFlowView();
+      break;
+    case 'items':
+      renderFunnelItemsView();
+      break;
+    case 'diff':
+      renderFunnelDiffView();
+      break;
+  }
+}
+
+/**
+ * Render funnel flow view (matrix)
+ */
+function renderFunnelFlowView() {
+  const items = Object.entries(itemTracker.items);
+
+  if (items.length === 0) {
+    elements.funnelFlowEmpty.style.display = 'block';
+    elements.funnelFlowContent.style.display = 'none';
+    return;
+  }
+
+  elements.funnelFlowEmpty.style.display = 'none';
+  elements.funnelFlowContent.style.display = 'block';
+
+  const columns = getFunnelColumns();
+
+  // Render header
+  let headerHTML = '<tr><th class="col-item-id">Item ID</th><th class="col-item-name">Item Name</th>';
+  columns.forEach(col => {
+    headerHTML += `<th>${col.label}</th>`;
+  });
+  headerHTML += '</tr>';
+  elements.funnelMatrixHead.innerHTML = headerHTML;
+
+  // Render body
+  let bodyHTML = '';
+  items.forEach(([itemId, item]) => {
+    bodyHTML += `<tr>
+      <td class="col-item-id" title="${itemId}">${itemId}</td>
+      <td class="col-item-name" title="${item.itemName}">${item.itemName || '-'}</td>`;
+
+    columns.forEach(col => {
+      // Count events matching this column
+      const matchingEvents = item.events.filter(e => e.columnKey === col.key);
+      const count = matchingEvents.length;
+
+      if (count > 0) {
+        if (count > 1) {
+          bodyHTML += `<td><span class="funnel-cell-check">&#10003;</span> <span class="funnel-cell-count">(${count})</span></td>`;
+        } else {
+          bodyHTML += `<td><span class="funnel-cell-check">&#10003;</span></td>`;
+        }
+      } else {
+        bodyHTML += `<td><span class="funnel-cell-empty">-</span></td>`;
+      }
+    });
+
+    bodyHTML += '</tr>';
+  });
+  elements.funnelMatrixBody.innerHTML = bodyHTML;
+}
+
+/**
+ * Render funnel items view (cards)
+ */
+function renderFunnelItemsView() {
+  const items = Object.entries(itemTracker.items);
+
+  if (items.length === 0) {
+    elements.funnelItemsEmpty.style.display = 'block';
+    elements.funnelItemsContent.style.display = 'none';
+    return;
+  }
+
+  elements.funnelItemsEmpty.style.display = 'none';
+  elements.funnelItemsContent.style.display = 'block';
+
+  let html = '';
+  items.forEach(([itemId, item]) => {
+    // Sort events by timestamp
+    const sortedEvents = [...item.events].sort((a, b) => a.timestamp - b.timestamp);
+
+    html += `
+      <div class="funnel-item-card">
+        <div class="funnel-item-card-header">
+          <div class="funnel-item-card-title">
+            <span class="funnel-item-id">${itemId}</span>
+            <span class="funnel-item-name">${item.itemName || ''}</span>
+          </div>
+          <span class="funnel-item-event-count">${sortedEvents.length}건의 이벤트</span>
+        </div>
+        <div class="funnel-item-card-body">
+          <div class="funnel-event-timeline">
+            ${sortedEvents.map(event => {
+              const time = new Date(event.timestamp).toLocaleTimeString();
+              let pagePath = event.pageLocation;
+              try {
+                pagePath = new URL(event.pageLocation).pathname;
+              } catch (e) {}
+
+              const params = [];
+              if (event.itemData.Price) params.push(`price=${event.itemData.Price}`);
+              if (event.itemData.Quantity) params.push(`qty=${event.itemData.Quantity}`);
+
+              return `
+                <div class="funnel-event-item">
+                  <span class="funnel-event-time">${time}</span>
+                  <span class="funnel-event-name">[${event.eventName}]</span>
+                  <span class="funnel-event-page">${pagePath}</span>
+                  ${params.length > 0 ? `<span class="funnel-event-params">${params.join(', ')}</span>` : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+  });
+
+  elements.funnelItemsContent.innerHTML = html;
+}
+
+/**
+ * Update diff item select dropdown
+ */
+function updateDiffItemSelect() {
+  // Save current selection
+  const currentSelection = elements.diffItemSelect.value;
+
+  // Get search filter
+  const searchText = (elements.diffItemSearch.value || '').toLowerCase().trim();
+
+  const items = Object.entries(itemTracker.items);
+
+  // Filter items by search text
+  const filteredItems = items.filter(([itemId, item]) => {
+    if (!searchText) return true;
+    const itemIdLower = itemId.toLowerCase();
+    const itemNameLower = (item.itemName || '').toLowerCase();
+    return itemIdLower.includes(searchText) || itemNameLower.includes(searchText);
+  });
+
+  let optionsHTML = `<option value="">-- 아이템을 선택하세요 (${filteredItems.length}/${items.length}) --</option>`;
+
+  filteredItems.forEach(([itemId, item]) => {
+    // Check for inconsistencies
+    const hasInconsistency = checkItemInconsistency(item);
+    const inconsistencyLabel = hasInconsistency ? '(불일치) ' : '';
+    const eventCountLabel = `[${item.events.length}건]`;
+
+    optionsHTML += `<option value="${itemId}" ${hasInconsistency ? 'class="has-inconsistency"' : ''}>
+      ${inconsistencyLabel}${itemId} ${item.itemName ? `(${item.itemName})` : ''} ${eventCountLabel}
+    </option>`;
+  });
+
+  elements.diffItemSelect.innerHTML = optionsHTML;
+
+  // Restore selection if the item still exists and is in filtered list
+  if (currentSelection && itemTracker.items[currentSelection]) {
+    const isInFiltered = filteredItems.some(([id]) => id === currentSelection);
+    if (isInFiltered) {
+      elements.diffItemSelect.value = currentSelection;
+    }
+  }
+}
+
+/**
+ * Get compare fields from schema or use defaults
+ * Returns { fields: [...], source: 'schema' | 'default' }
+ */
+function getCompareFieldsFromSchema() {
+  // Map schema property names to PR field names (GA4 parser uses these keys)
+  const schemaToKeyMap = {
+    'item_id': 'ID',
+    'item_name': 'Name',
+    'item_brand': 'Brand',
+    'item_category': 'Category',
+    'item_category2': 'Category2',
+    'item_category3': 'Category3',
+    'item_category4': 'Category4',
+    'item_category5': 'Category5',
+    'item_variant': 'Variant',
+    'price': 'Price',
+    'quantity': 'Quantity',
+    'coupon': 'Coupon Code',
+    'index': 'Position',
+    'discount': 'Discount',
+    'affiliation': 'Affiliation',
+    'item_list_name': 'List Name',
+    'item_list_id': 'List ID',
+    // Additional mappings for direct field names
+    'id': 'ID',
+    'name': 'Name',
+    'brand': 'Brand',
+    'category': 'Category',
+    'variant': 'Variant'
+  };
+
+  // Default fields if no schema
+  const defaultFields = [
+    { key: 'ID', label: 'item_id' },
+    { key: 'Name', label: 'item_name' },
+    { key: 'Brand', label: 'item_brand' },
+    { key: 'Category', label: 'item_category' },
+    { key: 'Price', label: 'price' },
+    { key: 'Quantity', label: 'quantity' },
+    { key: 'Variant', label: 'item_variant' }
+  ];
+
+  // If no schema, return defaults
+  if (!currentSchema || !currentSchema.events) {
+    console.log('[GA4 Capture] No schema loaded, using default item fields');
+    return { fields: defaultFields, source: 'default' };
+  }
+
+  // Collect all unique item properties from schema events
+  const schemaItemProps = new Set();
+  currentSchema.events.forEach(event => {
+    if (event.itemsSchema && Array.isArray(event.itemsSchema) && event.itemsSchema.length > 0) {
+      event.itemsSchema.forEach(prop => {
+        // Normalize property name (handle both 'item_id' and 'id' formats)
+        const normalizedProp = prop.toLowerCase().trim();
+        schemaItemProps.add(normalizedProp);
+      });
+    }
+  });
+
+  console.log('[GA4 Capture] Schema item properties found:', [...schemaItemProps]);
+
+  // If no item properties in schema, return defaults
+  if (schemaItemProps.size === 0) {
+    console.log('[GA4 Capture] No item properties in schema, using default fields');
+    return { fields: defaultFields, source: 'default' };
+  }
+
+  // Convert schema properties to compare fields
+  const fields = [];
+  schemaItemProps.forEach(prop => {
+    const key = schemaToKeyMap[prop] || prop;
+    fields.push({ key: key, label: prop });
+  });
+
+  // Sort fields in a logical order (item_id first, then name, etc.)
+  const orderPriority = ['item_id', 'id', 'item_name', 'name', 'item_brand', 'brand', 'item_category', 'category', 'price', 'quantity'];
+  fields.sort((a, b) => {
+    const aIdx = orderPriority.indexOf(a.label);
+    const bIdx = orderPriority.indexOf(b.label);
+    if (aIdx === -1 && bIdx === -1) return a.label.localeCompare(b.label);
+    if (aIdx === -1) return 1;
+    if (bIdx === -1) return -1;
+    return aIdx - bIdx;
+  });
+
+  console.log('[GA4 Capture] Using schema item fields:', fields.map(f => f.label));
+  return { fields, source: 'schema' };
+}
+
+/**
+ * Sort events by funnel order (not by timestamp)
+ * Events are ordered according to ECOMMERCE_EVENTS or funnelConfig.steps
+ */
+function sortEventsByFunnelOrder(events) {
+  // Get the order from funnelConfig.steps
+  const stepOrder = {};
+  funnelConfig.steps.forEach((step, idx) => {
+    stepOrder[step.eventName] = idx;
+  });
+
+  // Also include ECOMMERCE_EVENTS for fallback
+  ECOMMERCE_EVENTS.forEach((eventName, idx) => {
+    if (stepOrder[eventName] === undefined) {
+      stepOrder[eventName] = 100 + idx; // Put after configured steps
+    }
+  });
+
+  return [...events].sort((a, b) => {
+    const orderA = stepOrder[a.eventName] !== undefined ? stepOrder[a.eventName] : 999;
+    const orderB = stepOrder[b.eventName] !== undefined ? stepOrder[b.eventName] : 999;
+
+    // If same event type, sort by timestamp
+    if (orderA === orderB) {
+      return a.timestamp - b.timestamp;
+    }
+    return orderA - orderB;
+  });
+}
+
+/**
+ * Check if item has any parameter inconsistencies
+ * Uses schema-based fields for comparison
+ */
+function checkItemInconsistency(item) {
+  if (item.events.length < 2) return false;
+
+  const { fields: compareFields } = getCompareFieldsFromSchema();
+  const sortedEvents = sortEventsByFunnelOrder(item.events);
+  const firstEvent = sortedEvents[0].itemData;
+
+  for (const event of sortedEvents.slice(1)) {
+    for (const field of compareFields) {
+      const firstVal = firstEvent[field.key];
+      const currVal = event.itemData[field.key];
+
+      // Only compare if both have values
+      if (firstVal !== undefined && currVal !== undefined && firstVal !== currVal) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Render funnel diff view (consistency check)
+ */
+function renderFunnelDiffView() {
+  const selectedItemId = elements.diffItemSelect.value;
+
+  if (!selectedItemId || !itemTracker.items[selectedItemId]) {
+    elements.funnelDiffEmpty.style.display = 'block';
+    elements.funnelDiffContent.style.display = 'none';
+    return;
+  }
+
+  elements.funnelDiffEmpty.style.display = 'none';
+  elements.funnelDiffContent.style.display = 'block';
+
+  const item = itemTracker.items[selectedItemId];
+
+  // Sort events by funnel order (not by timestamp)
+  const sortedEvents = sortEventsByFunnelOrder(item.events);
+
+  // Get compare fields from schema
+  const { fields: compareFields, source: fieldSource } = getCompareFieldsFromSchema();
+
+  // Check for inconsistencies
+  const hasInconsistency = checkItemInconsistency(item);
+  const statusClass = hasInconsistency ? 'inconsistent' : 'consistent';
+  const statusText = hasInconsistency ? '불일치 발견' : '일관성 확인됨';
+
+  // Schema info text
+  const schemaInfo = fieldSource === 'schema'
+    ? `(스키마: ${currentSchema.containerName}, ${compareFields.length}개 필드)`
+    : '(기본 필드 사용 - 스키마에 items 정의 없음)';
+
+  let html = `
+    <div class="funnel-diff-card">
+      <div class="funnel-diff-card-header">
+        <div class="funnel-diff-title">
+          <span class="funnel-item-id">${selectedItemId}</span>
+          <span class="funnel-item-name">${item.itemName || ''}</span>
+          <span class="funnel-diff-schema-info">${schemaInfo}</span>
+        </div>
+        <span class="funnel-diff-status ${statusClass}">${hasInconsistency ? '&#9888; ' : '&#10003; '}${statusText}</span>
+      </div>
+      <table class="funnel-diff-table">
+        <thead>
+          <tr>
+            <th class="param-col">파라미터</th>
+            ${sortedEvents.map(event => {
+              let pagePath = event.pageLocation;
+              try {
+                pagePath = new URL(event.pageLocation).pathname;
+              } catch (e) {}
+              return `
+                <th class="event-header-cell">
+                  <span class="event-name-label">${event.eventName}</span>
+                  <span class="event-page-label">${pagePath}</span>
+                </th>
+              `;
+            }).join('')}
+          </tr>
+        </thead>
+        <tbody>
+          ${compareFields.map(field => {
+            // Get all values for this field
+            const values = sortedEvents.map(e => e.itemData[field.key]);
+            // Check if all non-empty values are the same
+            const nonEmptyValues = values.filter(v => v !== undefined && v !== '');
+            const uniqueValues = [...new Set(nonEmptyValues)];
+            const isInconsistent = uniqueValues.length > 1;
+
+            return `
+              <tr>
+                <td class="param-col">${field.label}</td>
+                ${values.map((val, idx) => {
+                  if (val === undefined || val === '') {
+                    return `<td class="event-col"><span class="diff-value missing">(미수집)</span></td>`;
+                  }
+                  const isMismatch = isInconsistent && idx > 0 && val !== values[0];
+                  return `<td class="event-col"><span class="diff-value ${isMismatch ? 'mismatch' : 'match'}">${val}</span></td>`;
+                }).join('')}
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  elements.funnelDiffContent.innerHTML = html;
+}
+
+/**
+ * Open funnel settings modal
+ */
+function openFunnelSettingsModal() {
+  renderFunnelSettingsModal();
+  elements.funnelSettingsModal.classList.add('visible');
+}
+
+/**
+ * Close funnel settings modal
+ */
+function closeFunnelSettingsModal() {
+  elements.funnelSettingsModal.classList.remove('visible');
+}
+
+/**
+ * Render funnel settings modal content
+ */
+function renderFunnelSettingsModal() {
+  let html = '';
+
+  funnelConfig.steps.forEach((step, index) => {
+    const splitEnabled = step.splitBy?.enabled || false;
+    const splitParamName = step.splitBy?.paramName || 'event_action';
+    const splitValues = step.splitBy?.values || [];
+
+    html += `
+      <div class="funnel-step-item" data-step-id="${step.id}">
+        <div class="step-drag-handle">&#8942;&#8942;</div>
+        <div class="step-main">
+          <input type="text" class="step-event-name" value="${step.eventName}" placeholder="이벤트 이름">
+          <label class="step-split-toggle">
+            <input type="checkbox" class="step-split-enabled" ${splitEnabled ? 'checked' : ''}>
+            <span>파라미터로 구분</span>
+          </label>
+          <div class="step-split-config ${splitEnabled ? 'visible' : ''}">
+            <input type="text" class="step-param-name" value="${splitParamName}" placeholder="파라미터 이름">
+            <div class="step-values">
+              ${splitValues.map(val => `
+                <span class="step-value-tag">${val} <button class="btn-remove-value" data-value="${val}">&times;</button></span>
+              `).join('')}
+              <input type="text" class="step-add-value" placeholder="값 추가 (Enter)">
+            </div>
+          </div>
+        </div>
+        <button class="btn-remove-step" data-step-id="${step.id}">&#128465;</button>
+      </div>
+    `;
+  });
+
+  elements.funnelStepsList.innerHTML = html;
+
+  // Setup event listeners for modal elements
+  setupFunnelSettingsModalListeners();
+}
+
+/**
+ * Setup event listeners for funnel settings modal
+ */
+function setupFunnelSettingsModalListeners() {
+  // Remove step buttons
+  elements.funnelStepsList.querySelectorAll('.btn-remove-step').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const stepId = btn.dataset.stepId;
+      removeFunnelStep(stepId);
+      renderFunnelSettingsModal();
+    });
+  });
+
+  // Split toggle checkboxes
+  elements.funnelStepsList.querySelectorAll('.step-split-enabled').forEach(checkbox => {
+    checkbox.addEventListener('change', (e) => {
+      const stepItem = e.target.closest('.funnel-step-item');
+      const configDiv = stepItem.querySelector('.step-split-config');
+      configDiv.classList.toggle('visible', e.target.checked);
+    });
+  });
+
+  // Remove value buttons
+  elements.funnelStepsList.querySelectorAll('.btn-remove-value').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const stepItem = e.target.closest('.funnel-step-item');
+      const stepId = stepItem.dataset.stepId;
+      const value = btn.dataset.value;
+
+      const step = funnelConfig.steps.find(s => s.id === stepId);
+      if (step && step.splitBy) {
+        step.splitBy.values = step.splitBy.values.filter(v => v !== value);
+      }
+      renderFunnelSettingsModal();
+    });
+  });
+
+  // Add value inputs (Enter key)
+  elements.funnelStepsList.querySelectorAll('.step-add-value').forEach(input => {
+    input.addEventListener('keypress', (e) => {
+      if (e.key === 'Enter' && input.value.trim()) {
+        const stepItem = e.target.closest('.funnel-step-item');
+        const stepId = stepItem.dataset.stepId;
+        const value = input.value.trim();
+
+        const step = funnelConfig.steps.find(s => s.id === stepId);
+        if (step) {
+          if (!step.splitBy) {
+            step.splitBy = { enabled: true, paramName: 'event_action', values: [] };
+          }
+          if (!step.splitBy.values.includes(value)) {
+            step.splitBy.values.push(value);
+          }
+        }
+        renderFunnelSettingsModal();
+      }
+    });
+  });
+}
+
+/**
+ * Save funnel config from modal inputs
+ */
+function saveFunnelConfigFromModal() {
+  const stepItems = elements.funnelStepsList.querySelectorAll('.funnel-step-item');
+
+  const newSteps = [];
+  stepItems.forEach((item, index) => {
+    const stepId = item.dataset.stepId;
+    const eventName = item.querySelector('.step-event-name').value.trim();
+    const splitEnabled = item.querySelector('.step-split-enabled').checked;
+    const paramName = item.querySelector('.step-param-name').value.trim() || 'event_action';
+
+    // Get values from tags
+    const values = [];
+    item.querySelectorAll('.step-value-tag').forEach(tag => {
+      const removeBtn = tag.querySelector('.btn-remove-value');
+      if (removeBtn) {
+        values.push(removeBtn.dataset.value);
+      }
+    });
+
+    if (eventName) {
+      newSteps.push({
+        id: stepId,
+        eventName: eventName,
+        label: eventName,
+        order: index + 1,
+        splitBy: splitEnabled ? {
+          enabled: true,
+          paramName: paramName,
+          values: values
+        } : null
+      });
+    }
+  });
+
+  funnelConfig.steps = newSteps;
+  funnelConfig.source = 'custom';
+  saveFunnelConfig();
+}
+
+/**
+ * Generate funnel from GTM schema
+ */
+function generateFunnelFromSchema() {
+  if (!currentSchema || !currentSchema.events) return;
+
+  const ecommerceEvents = currentSchema.events
+    .filter(e => ECOMMERCE_EVENTS.includes(e.eventName))
+    .sort((a, b) => {
+      const orderA = ECOMMERCE_EVENTS.indexOf(a.eventName);
+      const orderB = ECOMMERCE_EVENTS.indexOf(b.eventName);
+      return orderA - orderB;
+    });
+
+  if (ecommerceEvents.length > 0) {
+    funnelConfig.steps = ecommerceEvents.map((e, idx) => ({
+      id: `step_${idx + 1}`,
+      eventName: e.eventName,
+      label: e.eventName,
+      order: idx + 1,
+      splitBy: null
+    }));
+    funnelConfig.source = 'gtm_schema';
+    saveFunnelConfig();
+    renderCurrentFunnelView();
   }
 }
 

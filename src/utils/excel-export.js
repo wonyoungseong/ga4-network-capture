@@ -299,77 +299,60 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
   // Base columns
   const baseColumns = ['eventName', 'timestamp', 'page_location', 'client_id', 'session_id'];
 
-  // Ecommerce common parameters from parsed.common (not event.params)
-  const ecommerceCommonParams = ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'];
-  const ecommerceParamNames = {
-    'cu': 'currency',
-    'ta': 'transaction_affiliation',
-    'tr': 'transaction_revenue',
-    'ts': 'transaction_shipping',
-    'tt': 'transaction_tax',
-    'tcc': 'coupon_code'
-  };
-
-  // Parameters to exclude from param columns (handled separately)
+  // Parameters to exclude from param columns (handled separately or not applicable)
   const excludeParams = new Set(['items', 'ecommerce']);
 
-  // Collect all unique parameter names from actual events (excluding items)
-  const actualParams = new Set();
-  events.forEach(({ event }) => {
-    if (event.params) {
-      Object.keys(event.params).forEach(key => {
-        if (!excludeParams.has(key)) {
-          actualParams.add(key);
-        }
-      });
-    }
-  });
+  // Determine parameter columns: STRICTLY schema-based when schema is provided
+  let paramColumns;
+  const hasSchema = schemaParams && schemaParams.length > 0;
 
-  // Combine schema params and actual params (schema first, then additional actual params)
-  // Exclude 'items' from schema params as well
-  const paramColumns = schemaParams.filter(p => !excludeParams.has(p));
-  actualParams.forEach(param => {
-    if (!paramColumns.includes(param)) {
-      paramColumns.push(param);
-    }
-  });
-
-  // Collect ecommerce common params - always include if schema has them or if present in data
-  const presentEcommerceParams = [];
-  // First check if any are in schema params
-  ecommerceCommonParams.forEach(key => {
-    const schemaName = ecommerceParamNames[key];
-    if (schemaParams.includes(schemaName) || schemaParams.includes(key)) {
-      if (!presentEcommerceParams.includes(key)) {
-        presentEcommerceParams.push(key);
-      }
-    }
-  });
-  // Then add any that are present in actual data
-  events.forEach(({ parsed }) => {
-    ecommerceCommonParams.forEach(key => {
-      if (parsed.common[key] && !presentEcommerceParams.includes(key)) {
-        presentEcommerceParams.push(key);
+  if (hasSchema) {
+    // Schema provided: use ONLY schema params (exclude items/ecommerce)
+    // DO NOT add columns from actual data - this ensures uncaptured params show as empty cells
+    paramColumns = schemaParams.filter(p => !excludeParams.has(p));
+  } else {
+    // No schema: collect all unique parameter names from actual events
+    const actualParams = new Set();
+    events.forEach(({ event }) => {
+      if (event.params) {
+        Object.keys(event.params).forEach(key => {
+          if (!excludeParams.has(key)) {
+            actualParams.add(key);
+          }
+        });
       }
     });
-  });
+    // Also collect ecommerce common params from actual data when no schema
+    events.forEach(({ parsed }) => {
+      ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'].forEach(key => {
+        if (parsed.common[key]) {
+          // Convert to readable name for display
+          const names = { 'cu': 'currency', 'ta': 'transaction_affiliation', 'tr': 'transaction_revenue', 'ts': 'transaction_shipping', 'tt': 'transaction_tax', 'tcc': 'coupon_code' };
+          actualParams.add(names[key] || key);
+        }
+      });
+    });
+    paramColumns = Array.from(actualParams);
+  }
 
-  // Determine item properties: use schema if available, otherwise collect from actual data
+  // Determine item properties: STRICTLY schema-based when itemsSchema is provided
   let itemProperties = [];
-  if (schemaItemsSchema && schemaItemsSchema.length > 0) {
-    // Use schema items properties - convert to standard format
+  const hasItemsSchema = schemaItemsSchema && schemaItemsSchema.length > 0;
+
+  if (hasItemsSchema) {
+    // Use schema items properties ONLY - DO NOT add from actual data
     itemProperties = schemaItemsSchema.map(prop => ({
       key: getItemKeyFromSchemaName(prop),  // schema name -> actual data key
       name: prop  // Use schema name for header
     }));
   } else {
-    // Fall back to collecting from actual data
+    // No items schema: fall back to collecting from actual data
     itemProperties = collectItemProperties(events);
   }
 
   // Determine max item count: use at least 1 if schema has items, otherwise from actual data
   let maxItemCount = getMaxItemCount(events);
-  if (schemaItemsSchema && schemaItemsSchema.length > 0 && maxItemCount === 0) {
+  if (hasItemsSchema && maxItemCount === 0) {
     maxItemCount = 1;  // Show at least 1 item column set if schema expects items
   }
 
@@ -381,9 +364,8 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
     });
   }
 
-  // Header row - add ecommerce common params between base and param columns
-  const ecommerceHeaders = presentEcommerceParams.map(key => ecommerceParamNames[key] || key);
-  const headers = [...baseColumns, ...ecommerceHeaders, ...paramColumns, ...itemColumns];
+  // Header row - parameter columns include schema-defined ecommerce params (currency, etc.)
+  const headers = [...baseColumns, ...paramColumns, ...itemColumns];
   const rows = [headers];
 
   // Data rows
@@ -397,19 +379,10 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
     row.push(parsed.common.cid || ''); // client_id
     row.push(parsed.common.sid || ''); // session_id
 
-    // Ecommerce common params (cu, ta, tr, etc.)
-    presentEcommerceParams.forEach(key => {
-      row.push(parsed.common[key] || '');
-    });
-
-    // Parameter columns (excluding items)
+    // Parameter columns - use getParamValueWithMapping for schema name -> GA4 key mapping
     paramColumns.forEach(paramName => {
-      const paramData = event.params?.[paramName];
-      if (paramData) {
-        row.push(paramData.value !== undefined ? paramData.value : paramData);
-      } else {
-        row.push(''); // Empty if not present
-      }
+      const value = getParamValueWithMapping(paramName, event.params, parsed.common);
+      row.push(value);
     });
 
     // Item columns
@@ -418,8 +391,8 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
       // GA4 products are 1-indexed (pr1, pr2, ...), convert to 0-indexed
       const product = products[i + 1] || {};
       itemProperties.forEach(prop => {
-        // Use key to get value from product
-        row.push(product[prop.key] || '');
+        // Use helper function to get value (handles array key mappings like index -> [Position, List Position])
+        row.push(getProductFieldValueForExcel(product, prop.key));
       });
     }
 
@@ -430,8 +403,9 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
 }
 
 /**
- * Convert schema item property name to actual data key
+ * Convert schema item property name to actual data key(s)
  * Schema uses item_id, item_name, etc. - data uses ID, Name, Category, etc.
+ * Returns array of possible keys for properties that can have multiple mappings
  */
 function getItemKeyFromSchemaName(schemaName) {
   const schemaToDataKey = {
@@ -448,13 +422,76 @@ function getItemKeyFromSchemaName(schemaName) {
     'quantity': 'Quantity',
     'coupon': 'Coupon Code',
     'discount': 'Discount',
-    'index': 'Position',
+    'index': ['Position', 'List Position'],  // ps -> Position, lp -> List Position
     'affiliation': 'Affiliation',
     'item_list_name': 'List Name',
     'item_list_id': 'List ID',
     'location_id': 'Location ID'
   };
   return schemaToDataKey[schemaName] || schemaName;
+}
+
+/**
+ * Get product field value handling array mappings
+ */
+function getProductFieldValueForExcel(product, keyOrKeys) {
+  if (Array.isArray(keyOrKeys)) {
+    for (const key of keyOrKeys) {
+      if (product[key] !== undefined && product[key] !== null && product[key] !== '') {
+        return product[key];
+      }
+    }
+    return '';
+  }
+  return product[keyOrKeys] || '';
+}
+
+/**
+ * Schema name to GA4 common parameter key mapping
+ * Used to find actual data when schema uses human-readable names
+ */
+const SCHEMA_TO_GA4_COMMON_MAP = {
+  'currency': 'cu',
+  'transaction_id': 'ti',
+  'affiliation': 'ta',
+  'transaction_affiliation': 'ta',
+  'value': 'tr',
+  'transaction_revenue': 'tr',
+  'shipping': 'ts',
+  'transaction_shipping': 'ts',
+  'tax': 'tt',
+  'transaction_tax': 'tt',
+  'coupon': 'tcc',
+  'coupon_code': 'tcc'
+};
+
+/**
+ * Get parameter value with schema-to-GA4 mapping support
+ * Checks event params first, then common params with mapping
+ * @param {string} paramName - Schema parameter name
+ * @param {Object} eventParams - Event parameters object
+ * @param {Object} commonParams - Common parameters object (parsed.common)
+ * @returns {any} Parameter value or empty string
+ */
+function getParamValueWithMapping(paramName, eventParams, commonParams) {
+  // 1. Check event params first (direct match)
+  if (eventParams && eventParams[paramName]) {
+    const paramData = eventParams[paramName];
+    return paramData.value !== undefined ? paramData.value : paramData;
+  }
+
+  // 2. Check GA4 common mapping (schema name -> GA4 key)
+  const ga4Key = SCHEMA_TO_GA4_COMMON_MAP[paramName];
+  if (ga4Key && commonParams && commonParams[ga4Key]) {
+    return commonParams[ga4Key];
+  }
+
+  // 3. Direct check in common params
+  if (commonParams && commonParams[paramName]) {
+    return commonParams[paramName];
+  }
+
+  return '';  // Not found
 }
 
 /**
@@ -625,12 +662,61 @@ export function downloadExcel(blob, filename) {
 }
 
 /**
- * Generate filename with timestamp
+ * Generate filename with Korean timestamp and site info
+ * Format: GA4 DEBUGGING_{{site_name}}_{{site_country}}_{{YYYYMMDD}}_{{HHmmss}}.xlsx
+ * @param {string} siteName - Site name from captured data
+ * @param {string} siteCountry - Site country from captured data
  */
-export function generateExcelFilename(prefix = 'ga4-export') {
+export function generateExcelFilename(siteName = '', siteCountry = '') {
+  // Korean time (UTC + 9)
   const now = new Date();
-  const timestamp = now.toISOString().replace(/[:.]/g, '-').substring(0, 19);
-  return `${prefix}_${timestamp}.xlsx`;
+  const koreaOffset = 9 * 60; // Korea is UTC+9
+  const koreaTime = new Date(now.getTime() + (koreaOffset + now.getTimezoneOffset()) * 60 * 1000);
+
+  const year = koreaTime.getFullYear();
+  const month = String(koreaTime.getMonth() + 1).padStart(2, '0');
+  const day = String(koreaTime.getDate()).padStart(2, '0');
+  const hours = String(koreaTime.getHours()).padStart(2, '0');
+  const minutes = String(koreaTime.getMinutes()).padStart(2, '0');
+  const seconds = String(koreaTime.getSeconds()).padStart(2, '0');
+
+  const dateStr = `${year}${month}${day}`;
+  const timeStr = `${hours}${minutes}${seconds}`;
+
+  // Sanitize site name and country for filename
+  const safeSiteName = (siteName || 'Unknown').replace(/[\\/:*?"<>|]/g, '_');
+  const safeSiteCountry = (siteCountry || 'Unknown').replace(/[\\/:*?"<>|]/g, '_');
+
+  return `GA4 DEBUGGING_${safeSiteName}_${safeSiteCountry}_${dateStr}_${timeStr}.xlsx`;
+}
+
+/**
+ * Extract site_name and site_country from requests
+ * @param {Array} requests - Array of captured requests
+ * @returns {Object} { siteName, siteCountry }
+ */
+function extractSiteInfo(requests) {
+  let siteName = '';
+  let siteCountry = '';
+
+  for (const request of requests) {
+    if (!request.parsed) continue;
+
+    for (const event of request.parsed.events) {
+      if (event.params) {
+        if (!siteName && event.params.site_name) {
+          siteName = event.params.site_name.value || event.params.site_name;
+        }
+        if (!siteCountry && event.params.site_country) {
+          siteCountry = event.params.site_country.value || event.params.site_country;
+        }
+        if (siteName && siteCountry) break;
+      }
+    }
+    if (siteName && siteCountry) break;
+  }
+
+  return { siteName, siteCountry };
 }
 
 /**
@@ -662,7 +748,10 @@ export async function exportExcelWithImages(requests, visits, screenshotMap, sch
 
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  const filename = generateExcelFilename('ga4-capture-with-images');
+
+  // Extract site info from requests for filename
+  const { siteName, siteCountry } = extractSiteInfo(requests);
+  const filename = generateExcelFilename(siteName, siteCountry);
   downloadExcel(blob, filename);
 }
 
@@ -886,7 +975,11 @@ export async function exportAsZip(requests, visits, screenshotMap, schema = null
   }
 
   const zipBlob = await zip.generateAsync({ type: 'blob' });
-  const filename = `ga4-export_${new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19)}.zip`;
+
+  // Extract site info and generate filename with Korean time
+  const { siteName, siteCountry } = extractSiteInfo(requests);
+  const excelFilename = generateExcelFilename(siteName, siteCountry);
+  const filename = excelFilename.replace('.xlsx', '.zip');
 
   const url = URL.createObjectURL(zipBlob);
   const link = document.createElement('a');
@@ -902,15 +995,24 @@ function generateExcelWithVisitId(requests, schema = null) {
   const eventGroups = groupRequestsByEventWithVisit(requests);
   const wb = XLSX.utils.book_new();
 
+  // Get schema parameters and items schema for each event (including common parameters)
   const schemaParams = {};
+  const schemaItemsMap = {};  // eventName -> itemsSchema array
+  const schemaCommonParams = schema?.commonParameters?.map(p => p.name) || [];
   if (schema?.events) {
     schema.events.forEach(event => {
-      schemaParams[event.eventName] = event.parameters.map(p => p.name);
+      // Combine event params with common params
+      const eventParams = event.parameters.map(p => p.name);
+      schemaParams[event.eventName] = [...eventParams, ...schemaCommonParams];
+      // Store items schema if exists
+      if (event.itemsSchema && event.itemsSchema.length > 0) {
+        schemaItemsMap[event.eventName] = event.itemsSchema;
+      }
     });
   }
 
   Object.entries(eventGroups).forEach(([eventName, events]) => {
-    const sheetData = createSheetDataWithVisitId(eventName, events, schemaParams[eventName] || []);
+    const sheetData = createSheetDataWithVisitId(eventName, events, schemaParams[eventName] || [], schemaItemsMap[eventName] || null);
     const ws = XLSX.utils.aoa_to_sheet(sheetData);
     ws['!cols'] = getColumnWidths(sheetData[0]);
     XLSX.utils.book_append_sheet(wb, ws, sanitizeSheetName(eventName));
@@ -930,47 +1032,73 @@ function generateExcelWithVisitId(requests, schema = null) {
   return new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 }
 
-function createSheetDataWithVisitId(eventName, events, schemaParams) {
+function createSheetDataWithVisitId(eventName, events, schemaParams, schemaItemsSchema = null) {
   const baseColumns = ['visitId', 'eventName', 'timestamp', 'page_location', 'client_id', 'session_id'];
-  const ecommerceCommonParams = ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'];
-  const ecommerceParamNames = {
-    'cu': 'currency', 'ta': 'transaction_affiliation', 'tr': 'transaction_revenue',
-    'ts': 'transaction_shipping', 'tt': 'transaction_tax', 'tcc': 'coupon_code'
-  };
 
+  // Parameters to exclude from param columns (handled separately or not applicable)
   const excludeParams = new Set(['items', 'ecommerce']);
-  const actualParams = new Set();
-  events.forEach(({ event }) => {
-    if (event.params) {
-      Object.keys(event.params).forEach(key => {
-        if (!excludeParams.has(key)) actualParams.add(key);
-      });
-    }
-  });
 
-  const paramColumns = schemaParams.filter(p => !excludeParams.has(p));
-  actualParams.forEach(param => {
-    if (!paramColumns.includes(param)) paramColumns.push(param);
-  });
+  // Determine parameter columns: STRICTLY schema-based when schema is provided
+  let paramColumns;
+  const hasSchema = schemaParams && schemaParams.length > 0;
 
-  const presentEcommerceParams = [];
-  events.forEach(({ parsed }) => {
-    ecommerceCommonParams.forEach(key => {
-      if (parsed.common[key] && !presentEcommerceParams.includes(key)) {
-        presentEcommerceParams.push(key);
+  if (hasSchema) {
+    // Schema provided: use ONLY schema params (exclude items/ecommerce)
+    // DO NOT add columns from actual data - this ensures uncaptured params show as empty cells
+    paramColumns = schemaParams.filter(p => !excludeParams.has(p));
+  } else {
+    // No schema: collect all unique parameter names from actual events
+    const actualParams = new Set();
+    events.forEach(({ event }) => {
+      if (event.params) {
+        Object.keys(event.params).forEach(key => {
+          if (!excludeParams.has(key)) {
+            actualParams.add(key);
+          }
+        });
       }
     });
-  });
+    // Also collect ecommerce common params from actual data when no schema
+    events.forEach(({ parsed }) => {
+      ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'].forEach(key => {
+        if (parsed.common[key]) {
+          const names = { 'cu': 'currency', 'ta': 'transaction_affiliation', 'tr': 'transaction_revenue', 'ts': 'transaction_shipping', 'tt': 'transaction_tax', 'tcc': 'coupon_code' };
+          actualParams.add(names[key] || key);
+        }
+      });
+    });
+    paramColumns = Array.from(actualParams);
+  }
 
-  const itemProperties = collectItemProperties(events);
-  const maxItemCount = getMaxItemCount(events);
+  // Determine item properties: STRICTLY schema-based when itemsSchema is provided
+  let itemProperties = [];
+  const hasItemsSchema = schemaItemsSchema && schemaItemsSchema.length > 0;
+
+  if (hasItemsSchema) {
+    // Use schema items properties ONLY - DO NOT add from actual data
+    itemProperties = schemaItemsSchema.map(prop => ({
+      key: getItemKeyFromSchemaName(prop),
+      name: prop
+    }));
+  } else {
+    // No items schema: fall back to collecting from actual data
+    itemProperties = collectItemProperties(events);
+  }
+
+  // Determine max item count: use at least 1 if schema has items, otherwise from actual data
+  let maxItemCount = getMaxItemCount(events);
+  if (hasItemsSchema && maxItemCount === 0) {
+    maxItemCount = 1;  // Show at least 1 item column set if schema expects items
+  }
+
+  // Generate items columns: items0_item_id, items0_item_name, items1_item_id, ...
   const itemColumns = [];
   for (let i = 0; i < maxItemCount; i++) {
     itemProperties.forEach(prop => itemColumns.push(`items${i}_${prop.name}`));
   }
 
-  const ecommerceHeaders = presentEcommerceParams.map(key => ecommerceParamNames[key] || key);
-  const headers = [...baseColumns, ...ecommerceHeaders, ...paramColumns, ...itemColumns];
+  // Header row - parameter columns include schema-defined ecommerce params (currency, etc.)
+  const headers = [...baseColumns, ...paramColumns, ...itemColumns];
   const rows = [headers];
 
   events.forEach(({ event, request, parsed, visitId }) => {
@@ -983,17 +1111,17 @@ function createSheetDataWithVisitId(eventName, events, schemaParams) {
       parsed.common.sid || ''
     ];
 
-    presentEcommerceParams.forEach(key => row.push(parsed.common[key] || ''));
-
+    // Parameter columns - use getParamValueWithMapping for schema name -> GA4 key mapping
     paramColumns.forEach(paramName => {
-      const paramData = event.params?.[paramName];
-      row.push(paramData ? (paramData.value !== undefined ? paramData.value : paramData) : '');
+      const value = getParamValueWithMapping(paramName, event.params, parsed.common);
+      row.push(value);
     });
 
+    // Item columns
     const products = parsed.products || {};
     for (let i = 0; i < maxItemCount; i++) {
       const product = products[i + 1] || {};
-      itemProperties.forEach(prop => row.push(product[prop.key] || ''));
+      itemProperties.forEach(prop => row.push(getProductFieldValueForExcel(product, prop.key)));
     }
 
     rows.push(row);

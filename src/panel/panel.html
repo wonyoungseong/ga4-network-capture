@@ -11,6 +11,7 @@
     <div class="tab-nav">
       <button class="tab-btn active" data-tab="capture">Capture</button>
       <button class="tab-btn" data-tab="schema">Schema</button>
+      <button class="tab-btn" data-tab="funnel">Item Funnel</button>
       <div class="tab-indicator" id="schema-indicator" style="display: none;">
         <span class="indicator-dot"></span>
       </div>
@@ -165,6 +166,90 @@
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Item Funnel Tab -->
+    <div class="tab-content" id="tab-funnel">
+      <!-- Funnel Toolbar -->
+      <div class="funnel-toolbar">
+        <div class="funnel-tabs">
+          <button class="funnel-tab-btn active" data-funnel-tab="flow">이벤트 흐름</button>
+          <button class="funnel-tab-btn" data-funnel-tab="items">아이템별 상세</button>
+          <button class="funnel-tab-btn" data-funnel-tab="diff">일관성 체크</button>
+        </div>
+        <div class="funnel-toolbar-right">
+          <span id="funnel-stats" class="count-badge">아이템: 0개 | 이벤트: 0건</span>
+          <button id="btn-funnel-settings" class="btn" title="Funnel Settings">
+            <span class="icon">&#9881;</span> 설정
+          </button>
+        </div>
+      </div>
+
+      <!-- Funnel Tab Panels -->
+      <div class="funnel-content">
+        <!-- Flow View (Matrix) -->
+        <div id="funnel-tab-flow" class="funnel-tab-panel active">
+          <div id="funnel-flow-empty" class="empty-state">
+            <div class="empty-icon">&#128202;</div>
+            <div class="empty-title">아이템 데이터가 없습니다</div>
+            <div class="empty-subtitle">이커머스 이벤트(select_item, add_to_cart 등)가 캡처되면 여기에 표시됩니다</div>
+          </div>
+          <div id="funnel-flow-content" class="funnel-flow-container" style="display: none;">
+            <table class="funnel-matrix-table" id="funnel-matrix-table">
+              <thead id="funnel-matrix-head"></thead>
+              <tbody id="funnel-matrix-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Items View (Cards) -->
+        <div id="funnel-tab-items" class="funnel-tab-panel">
+          <div id="funnel-items-empty" class="empty-state">
+            <div class="empty-icon">&#127991;</div>
+            <div class="empty-title">아이템 데이터가 없습니다</div>
+            <div class="empty-subtitle">이커머스 이벤트가 캡처되면 아이템별 상세 히스토리가 표시됩니다</div>
+          </div>
+          <div id="funnel-items-content" class="funnel-items-container" style="display: none;"></div>
+        </div>
+
+        <!-- Diff View (Consistency Check) -->
+        <div id="funnel-tab-diff" class="funnel-tab-panel">
+          <div class="funnel-diff-header">
+            <label for="diff-item-search">아이템 검색:</label>
+            <input type="text" id="diff-item-search" class="filter-input" placeholder="item_id 검색...">
+            <label for="diff-item-select">아이템 선택:</label>
+            <select id="diff-item-select" class="filter-select">
+              <option value="">-- 아이템을 선택하세요 --</option>
+            </select>
+          </div>
+          <div id="funnel-diff-empty" class="empty-state">
+            <div class="empty-icon">&#128269;</div>
+            <div class="empty-title">아이템을 선택하세요</div>
+            <div class="empty-subtitle">선택한 아이템의 이벤트간 파라미터 일관성을 비교합니다</div>
+          </div>
+          <div id="funnel-diff-content" class="funnel-diff-container" style="display: none;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Funnel Settings Modal -->
+  <div id="funnel-settings-modal" class="modal">
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <span>퍼널 설정</span>
+        <button class="btn-close" id="funnel-settings-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="funnel-steps-list" id="funnel-steps-list">
+          <!-- Funnel steps will be dynamically generated -->
+        </div>
+        <button id="btn-add-step" class="btn btn-sm">+ 스텝 추가</button>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-reset-funnel" class="btn">기본값으로 초기화</button>
+        <button id="btn-save-funnel" class="btn btn-primary">저장</button>
       </div>
     </div>
   </div>
