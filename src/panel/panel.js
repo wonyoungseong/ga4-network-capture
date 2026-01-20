@@ -19,6 +19,22 @@ import {
   createBlobUrl,
   revokeBlobUrl
 } from '../utils/screenshot-storage.js';
+import {
+  openDB as openRecordingDB,
+  saveRecording,
+  getRecording,
+  getAllRecordings,
+  updateRecording,
+  deleteRecording,
+  clearAllRecordings,
+  checkAndCleanupStorage,
+  getStorageStats,
+  generateRecordingId,
+  generateFilename as generateRecordingFilename,
+  formatDuration,
+  formatTimestamp
+} from '../utils/qa-storage.js';
+import { exportQAReportAsZip, exportVideoOnly, exportMetadataOnly, exportMultipleRecordingsAsZip } from '../utils/qa-export.js';
 
 // State
 let requests = [];
@@ -64,7 +80,7 @@ const DEFAULT_ECOMMERCE_STEPS = [
     splitBy: {
       enabled: true,
       paramName: 'event_action',
-      values: ['begin_checkout1', 'begin_checkout2', 'begin_checkout3', 'begin_checkout4']
+      values: ['begin checkout1', 'begin checkout2', 'begin checkout3', 'begin checkout4']
     }
   },
   {
@@ -97,8 +113,51 @@ const itemTracker = {
   sessionId: ''
 };
 
+// Collected parameter values per event type for suggestions
+// Structure: { eventName: { paramName: Set([value1, value2, ...]) } }
+const collectedParamValues = {};
+
 // Current active funnel sub-tab
 let activeFunnelTab = 'flow';
+
+// ===== Screen Recording State =====
+
+// Recording state management
+const recordingState = {
+  isRecording: false,
+  mediaRecorder: null,
+  stream: null,
+  chunks: [],
+  startTime: null,
+  capturedEvents: [],  // Events captured during recording
+  timer: null,         // Max duration timer
+  durationTimer: null, // UI update timer
+  currentBlob: null,   // Current recording blob (for modal)
+  recordingTabId: null, // Recording helper tab ID (for desktopCapture approach)
+  storageListener: null, // Storage change listener (for cleanup)
+  tabRemovedListener: null, // Tab removed listener (for cleanup)
+  isStopping: false, // Flag to indicate intentional stop
+  sessionId: null // Unique session ID to prevent race conditions between recordings
+};
+
+// QA Modal context - tracks which events array is currently being used
+const currentQAContext = {
+  capturedEvents: [],   // Events array for current modal session
+  recordingId: null     // Recording ID if editing existing (null for new recording)
+};
+
+// Recording configuration
+const RECORDING_CONFIG = {
+  maxDuration: 5 * 60 * 1000,  // 5 minutes max
+  chunkInterval: 1000,          // 1 second chunks
+  videoConstraints: {
+    mandatory: {
+      maxWidth: 1920,
+      maxHeight: 1080,
+      maxFrameRate: 30
+    }
+  }
+};
 
 // DOM Elements
 const elements = {
@@ -184,7 +243,60 @@ const elements = {
   funnelStepsList: document.getElementById('funnel-steps-list'),
   btnAddStep: document.getElementById('btn-add-step'),
   btnResetFunnel: document.getElementById('btn-reset-funnel'),
-  btnSaveFunnel: document.getElementById('btn-save-funnel')
+  btnSaveFunnel: document.getElementById('btn-save-funnel'),
+
+  // Recording elements
+  btnRecordStart: document.getElementById('btn-record-start'),
+  btnRecordStop: document.getElementById('btn-record-stop'),
+  recordTimer: document.querySelector('#btn-record-stop .record-timer'),
+  btnRecordingList: document.getElementById('btn-recording-list'),
+  recordingCount: document.querySelector('#btn-recording-list .recording-count'),
+
+  // QA Report Modal
+  qaReportModal: document.getElementById('qa-report-modal'),
+  qaModalClose: document.getElementById('qa-modal-close'),
+  qaPreviewVideo: document.getElementById('qa-preview-video'),
+  qaDuration: document.getElementById('qa-duration'),
+  qaEventName: document.getElementById('qa-event-name'),
+  qaSummary: document.getElementById('qa-summary'),
+  qaCurrentBehavior: document.getElementById('qa-current-behavior'),
+  qaExpectedBehavior: document.getElementById('qa-expected-behavior'),
+  qaVerificationSteps: document.getElementById('qa-verification-steps'),
+  qaSeverityOptions: document.querySelectorAll('input[name="severity"]'),
+  qaEventsTable: document.getElementById('qa-events-table'),
+  btnQaCancel: document.getElementById('btn-qa-cancel'),
+  btnQaSave: document.getElementById('btn-qa-save'),
+  btnQaExport: document.getElementById('btn-qa-export'),
+
+  // Recording List Modal
+  recordingListModal: document.getElementById('recording-list-modal'),
+  recordingListClose: document.getElementById('recording-list-close'),
+  recordingListContent: document.getElementById('recording-list-content'),
+  recordingListEmpty: document.getElementById('recording-list-empty'),
+  recordingListFooter: document.getElementById('recording-list-footer'),
+  recordingSelectAll: document.getElementById('recording-select-all'),
+  selectedCount: document.getElementById('selected-count'),
+  btnExportSelected: document.getElementById('btn-export-selected'),
+  btnClearAllRecordings: document.getElementById('btn-clear-recordings'),
+
+  // Storage Info
+  storageCount: document.getElementById('storage-count'),
+  storageUsed: document.getElementById('storage-used'),
+  storageMax: document.getElementById('storage-max'),
+  storageBarFill: document.getElementById('storage-bar-fill'),
+
+  // Video Player Modal
+  videoPlayerModal: document.getElementById('video-player-modal'),
+  videoPlayerClose: document.getElementById('video-player-close'),
+  videoPlayerTitle: document.getElementById('video-player-title'),
+  videoPlayerVideo: document.getElementById('video-player-video'),
+  videoPlayerMeta: document.getElementById('video-player-meta'),
+  btnVideoFolder: document.getElementById('btn-video-folder'),
+  btnVideoEdit: document.getElementById('btn-video-edit'),
+  btnVideoExport: document.getElementById('btn-video-export'),
+
+  // Toast container
+  toastContainer: document.getElementById('toast-container')
 };
 
 /**
@@ -199,6 +311,7 @@ async function init() {
   setupExportDropdown();
   setupScreenshotModal();
   setupFunnelListeners();
+  setupRecordingListeners();
 
   // Initialize screenshot database
   try {
@@ -206,6 +319,16 @@ async function init() {
     console.log('[GA4 Capture] Screenshot database initialized');
   } catch (error) {
     console.error('[GA4 Capture] Failed to initialize screenshot database:', error);
+  }
+
+  // Initialize recording database
+  try {
+    await openRecordingDB();
+    await checkAndCleanupStorage();
+    await updateRecordingListCount();
+    console.log('[GA4 Capture] Recording database initialized');
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to initialize recording database:', error);
   }
 
   // Load saved schema
@@ -821,6 +944,9 @@ function addRequest(request) {
 
   // Track items for funnel
   trackItemsFromRequest(request);
+
+  // Capture events during recording
+  captureEventDuringRecording(request);
 
   requests.push(request);
 
@@ -2511,6 +2637,38 @@ function getColumnKey(eventName, eventParams) {
 }
 
 /**
+ * Collect parameter values from event for suggestions
+ */
+function collectParamValuesFromEvent(eventName, eventParams) {
+  if (!eventName || !eventParams) return;
+
+  // Initialize storage for this event if needed
+  if (!collectedParamValues[eventName]) {
+    collectedParamValues[eventName] = {};
+  }
+
+  // Collect all parameter values
+  for (const [paramName, paramData] of Object.entries(eventParams)) {
+    const value = paramData?.value !== undefined ? paramData.value : paramData;
+    if (value === undefined || value === null || value === '') continue;
+
+    if (!collectedParamValues[eventName][paramName]) {
+      collectedParamValues[eventName][paramName] = new Set();
+    }
+    collectedParamValues[eventName][paramName].add(String(value));
+  }
+}
+
+/**
+ * Get collected values for a specific event and parameter
+ */
+function getCollectedParamValues(eventName, paramName) {
+  const eventData = collectedParamValues[eventName];
+  if (!eventData || !eventData[paramName]) return [];
+  return Array.from(eventData[paramName]).sort();
+}
+
+/**
  * Track items from a request
  */
 function trackItemsFromRequest(request) {
@@ -2522,6 +2680,11 @@ function trackItemsFromRequest(request) {
 
   // Process each event in the request
   parsed.events.forEach(event => {
+    // Collect parameter values for suggestions (for all ecommerce events)
+    if (ECOMMERCE_EVENTS.includes(event.name)) {
+      collectParamValuesFromEvent(event.name, event.params);
+    }
+
     // Only track funnel events
     if (!funnelEvents.includes(event.name)) return;
     // Only track events with products
@@ -2575,6 +2738,10 @@ function clearItemTracker() {
   itemTracker.events = [];
   itemTracker.clientId = '';
   itemTracker.sessionId = '';
+  // Clear collected param values
+  for (const key in collectedParamValues) {
+    delete collectedParamValues[key];
+  }
   updateFunnelStats();
 }
 
@@ -3028,8 +3195,12 @@ function renderFunnelSettingsModal() {
     const splitParamName = step.splitBy?.paramName || 'event_action';
     const splitValues = step.splitBy?.values || [];
 
+    // Get suggested values from collected data
+    const suggestedValues = getCollectedParamValues(step.eventName, splitParamName)
+      .filter(v => !splitValues.includes(v)); // Exclude already added values
+
     html += `
-      <div class="funnel-step-item" data-step-id="${step.id}">
+      <div class="funnel-step-item" data-step-id="${step.id}" data-event-name="${step.eventName}">
         <div class="step-drag-handle">&#8942;&#8942;</div>
         <div class="step-main">
           <input type="text" class="step-event-name" value="${step.eventName}" placeholder="이벤트 이름">
@@ -3045,6 +3216,14 @@ function renderFunnelSettingsModal() {
               `).join('')}
               <input type="text" class="step-add-value" placeholder="값 추가 (Enter)">
             </div>
+            ${suggestedValues.length > 0 ? `
+              <div class="step-suggestions">
+                <span class="suggestions-label">수집된 값:</span>
+                ${suggestedValues.map(val => `
+                  <button class="btn-suggestion" data-value="${val}" title="클릭하여 추가">${val}</button>
+                `).join('')}
+              </div>
+            ` : ''}
           </div>
         </div>
         <button class="btn-remove-step" data-step-id="${step.id}">&#128465;</button>
@@ -3116,6 +3295,42 @@ function setupFunnelSettingsModalListeners() {
       }
     });
   });
+
+  // Suggestion buttons - click to add value
+  elements.funnelStepsList.querySelectorAll('.btn-suggestion').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const stepItem = e.target.closest('.funnel-step-item');
+      const stepId = stepItem.dataset.stepId;
+      const value = btn.dataset.value;
+
+      const step = funnelConfig.steps.find(s => s.id === stepId);
+      if (step) {
+        if (!step.splitBy) {
+          const paramNameInput = stepItem.querySelector('.step-param-name');
+          step.splitBy = { enabled: true, paramName: paramNameInput?.value || 'event_action', values: [] };
+        }
+        if (!step.splitBy.values.includes(value)) {
+          step.splitBy.values.push(value);
+        }
+      }
+      renderFunnelSettingsModal();
+    });
+  });
+
+  // Update suggestions when param name changes
+  elements.funnelStepsList.querySelectorAll('.step-param-name').forEach(input => {
+    input.addEventListener('change', (e) => {
+      const stepItem = e.target.closest('.funnel-step-item');
+      const stepId = stepItem.dataset.stepId;
+      const paramName = input.value.trim();
+
+      const step = funnelConfig.steps.find(s => s.id === stepId);
+      if (step && step.splitBy) {
+        step.splitBy.paramName = paramName;
+      }
+      renderFunnelSettingsModal();
+    });
+  });
 }
 
 /**
@@ -3185,6 +3400,1321 @@ function generateFunnelFromSchema() {
     funnelConfig.source = 'gtm_schema';
     saveFunnelConfig();
     renderCurrentFunnelView();
+  }
+}
+
+// ===== Screen Recording Functions =====
+
+/**
+ * Setup recording-related event listeners
+ */
+function setupRecordingListeners() {
+  // Record Start button
+  if (elements.btnRecordStart) {
+    elements.btnRecordStart.addEventListener('click', () => {
+      if (!recordingState.isRecording) {
+        startRecording();
+      }
+    });
+  }
+
+  // Record Stop button
+  if (elements.btnRecordStop) {
+    elements.btnRecordStop.addEventListener('click', () => {
+      if (recordingState.isRecording) {
+        stopRecording();
+      }
+    });
+  }
+
+  // Recording list button
+  if (elements.btnRecordingList) {
+    elements.btnRecordingList.addEventListener('click', showRecordingListModal);
+  }
+
+  // QA Modal close
+  if (elements.qaModalClose) {
+    elements.qaModalClose.addEventListener('click', closeQAModal);
+  }
+
+  // QA Modal buttons
+  if (elements.btnQaCancel) {
+    elements.btnQaCancel.addEventListener('click', closeQAModal);
+  }
+
+  if (elements.btnQaSave) {
+    elements.btnQaSave.addEventListener('click', saveQAReport);
+  }
+
+  if (elements.btnQaExport) {
+    elements.btnQaExport.addEventListener('click', exportQAReport);
+  }
+
+  // Recording List Modal close
+  if (elements.recordingListClose) {
+    elements.recordingListClose.addEventListener('click', closeRecordingListModal);
+  }
+
+  // Select all checkbox
+  if (elements.recordingSelectAll) {
+    elements.recordingSelectAll.addEventListener('change', (e) => {
+      toggleSelectAll(e.target.checked);
+    });
+  }
+
+  // Export selected button
+  if (elements.btnExportSelected) {
+    elements.btnExportSelected.addEventListener('click', exportSelectedRecordings);
+  }
+
+  if (elements.btnClearAllRecordings) {
+    elements.btnClearAllRecordings.addEventListener('click', confirmClearAllRecordings);
+  }
+
+  // Video Player Modal close
+  if (elements.videoPlayerClose) {
+    elements.videoPlayerClose.addEventListener('click', closeVideoPlayerModal);
+  }
+
+  if (elements.btnVideoEdit) {
+    elements.btnVideoEdit.addEventListener('click', editCurrentRecording);
+  }
+
+  if (elements.btnVideoExport) {
+    elements.btnVideoExport.addEventListener('click', exportCurrentRecording);
+  }
+
+  // Close modals on background click
+  [elements.qaReportModal, elements.recordingListModal, elements.videoPlayerModal].forEach(modal => {
+    if (modal) {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) {
+          modal.classList.remove('visible');
+          // Stop video when closing video player
+          if (modal === elements.videoPlayerModal && elements.videoPlayerVideo) {
+            elements.videoPlayerVideo.pause();
+            elements.videoPlayerVideo.src = '';
+          }
+        }
+      });
+    }
+  });
+}
+
+/**
+ * Check Chrome version for tabCapture support
+ */
+function checkChromeVersion() {
+  const match = navigator.userAgent.match(/Chrome\/(\d+)/);
+  return match ? parseInt(match[1]) : 0;
+}
+
+/**
+ * Start recording the current tab using desktopCapture API
+ * Opens a helper tab to handle the recording (bypasses DevTools context limitations)
+ */
+async function startRecording() {
+  // Chrome version check
+  const chromeVersion = checkChromeVersion();
+  if (chromeVersion < 116) {
+    showToast('녹화 기능은 Chrome 116 이상에서 지원됩니다.', 'error');
+    return;
+  }
+
+  try {
+    // Get the inspected tab ID from devtools
+    const inspectedTabId = window.GA4Capture?.inspectedTabId;
+
+    if (!inspectedTabId) {
+      throw new Error('검사 중인 탭 ID를 가져올 수 없습니다. 페이지를 새로고침 후 다시 시도해 주세요.');
+    }
+
+    // Check if the inspected tab is a capturable page
+    const tabInfo = await new Promise((resolve) => {
+      chrome.tabs.get(inspectedTabId, (tab) => {
+        resolve(tab);
+      });
+    });
+
+    // Check for restricted URLs
+    if (tabInfo?.url) {
+      const url = tabInfo.url;
+      if (url.startsWith('chrome://') ||
+          url.startsWith('chrome-extension://') ||
+          url.startsWith('devtools://') ||
+          url.startsWith('edge://') ||
+          url.startsWith('about:') ||
+          url.includes('chrome.google.com/webstore')) {
+        throw new Error('이 페이지는 녹화할 수 없습니다. 일반 웹 페이지에서 시도해 주세요.');
+      }
+    }
+
+    // Clear any previous recording result
+    await chrome.storage.local.remove('ga4_recording_result');
+
+    // Clean up any existing listeners from previous recordings
+    if (recordingState.storageListener) {
+      chrome.storage.onChanged.removeListener(recordingState.storageListener);
+      recordingState.storageListener = null;
+    }
+    if (recordingState.tabRemovedListener) {
+      chrome.tabs.onRemoved.removeListener(recordingState.tabRemovedListener);
+      recordingState.tabRemovedListener = null;
+    }
+
+    // Initialize recording state for event capture
+    recordingState.startTime = Date.now();
+    recordingState.capturedEvents = [];
+    recordingState.isRecording = true;
+    recordingState.recordingTabId = null;
+    recordingState.isStopping = false;
+    // Generate unique session ID to prevent race conditions between recordings
+    recordingState.sessionId = `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+
+    // Open recording helper tab
+    const recordingTab = await chrome.tabs.create({
+      url: chrome.runtime.getURL('recording/recording.html'),
+      pinned: true,
+      active: true
+    });
+
+    recordingState.recordingTabId = recordingTab.id;
+
+    // Wait for recording tab to load and send start message
+    const sendStartMessage = () => {
+      return new Promise((resolve, reject) => {
+        const listener = (tabId, info) => {
+          if (tabId === recordingTab.id && info.status === 'complete') {
+            chrome.tabs.onUpdated.removeListener(listener);
+
+            // Small delay to ensure page scripts are loaded
+            setTimeout(() => {
+              chrome.tabs.sendMessage(recordingTab.id, {
+                name: 'startRecording',
+                config: {
+                  sourceTabId: inspectedTabId,
+                  maxDuration: RECORDING_CONFIG.maxDuration
+                }
+              }, (response) => {
+                if (chrome.runtime.lastError) {
+                  reject(new Error(chrome.runtime.lastError.message));
+                } else {
+                  resolve(response);
+                }
+              });
+            }, 300);
+          }
+        };
+        chrome.tabs.onUpdated.addListener(listener);
+
+        // Timeout after 10 seconds
+        setTimeout(() => {
+          chrome.tabs.onUpdated.removeListener(listener);
+          reject(new Error('녹화 페이지 로드 시간 초과'));
+        }, 10000);
+      });
+    };
+
+    await sendStartMessage();
+
+    // Update UI
+    updateRecordButton(true);
+    showToast('화면 선택 창에서 녹화할 탭을 선택하세요.');
+
+    // Clear any previous recording state
+    await chrome.storage.local.remove(['ga4_recording_started', 'ga4_recording_result']);
+
+    // Listen for recording start and result in storage
+    recordingState.storageListener = async (changes, areaName) => {
+      if (areaName !== 'local') return;
+
+      // Handle recording actually started (after user selects screen)
+      if (changes.ga4_recording_started) {
+        const startData = changes.ga4_recording_started.newValue;
+        if (startData) {
+          // Update start time to actual recording start
+          recordingState.startTime = startData.startTime;
+          recordingState.capturedEvents = []; // Reset events from actual start
+
+          // Start timer display now
+          if (recordingState.durationTimer) {
+            clearInterval(recordingState.durationTimer);
+          }
+          recordingState.durationTimer = setInterval(() => {
+            const elapsed = Math.floor((Date.now() - recordingState.startTime) / 1000);
+            updateRecordingTimer(elapsed);
+          }, 1000);
+
+          showToast('녹화가 시작되었습니다.');
+        }
+      }
+
+      // Handle recording result
+      if (changes.ga4_recording_result) {
+        const result = changes.ga4_recording_result.newValue;
+        if (result) {
+          // Clean up listeners
+          if (recordingState.storageListener) {
+            chrome.storage.onChanged.removeListener(recordingState.storageListener);
+            recordingState.storageListener = null;
+          }
+          if (recordingState.tabRemovedListener) {
+            chrome.tabs.onRemoved.removeListener(recordingState.tabRemovedListener);
+            recordingState.tabRemovedListener = null;
+          }
+          await handleRecordingResult(result);
+        }
+      }
+    };
+    chrome.storage.onChanged.addListener(recordingState.storageListener);
+
+    // Also listen for recording tab close
+    recordingState.tabRemovedListener = (tabId) => {
+      if (tabId === recordingState.recordingTabId) {
+        // Capture current session ID in closure to detect if new recording started
+        const currentSessionId = recordingState.sessionId;
+
+        // Clean up this listener
+        if (recordingState.tabRemovedListener) {
+          chrome.tabs.onRemoved.removeListener(recordingState.tabRemovedListener);
+          recordingState.tabRemovedListener = null;
+        }
+
+        // If we're intentionally stopping, wait for storage result
+        // Add delay to allow storage write to complete
+        setTimeout(async () => {
+          // If session ID changed, a new recording has started - ignore this callback
+          if (currentSessionId !== recordingState.sessionId) {
+            console.log('[GA4 Capture] Session changed, ignoring old callback');
+            return;
+          }
+
+          const data = await chrome.storage.local.get('ga4_recording_result');
+          if (!data.ga4_recording_result && !recordingState.isStopping) {
+            // Recording was cancelled (not intentionally stopped)
+            if (recordingState.storageListener) {
+              chrome.storage.onChanged.removeListener(recordingState.storageListener);
+              recordingState.storageListener = null;
+            }
+            recordingState.isRecording = false;
+            if (recordingState.durationTimer) {
+              clearInterval(recordingState.durationTimer);
+            }
+            updateRecordButton(false);
+            showToast('녹화가 취소되었습니다.');
+          }
+        }, 500); // Wait 500ms for storage write
+      }
+    };
+    chrome.tabs.onRemoved.addListener(recordingState.tabRemovedListener);
+
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to start recording:', error);
+
+    // Provide user-friendly error messages
+    let userMessage = '녹화를 시작할 수 없습니다.';
+
+    if (error.message?.includes('녹화할 수 없습니다') ||
+        error.message?.includes('탭 ID를 가져올 수 없습니다') ||
+        error.message?.includes('새로고침') ||
+        error.message?.includes('시간 초과')) {
+      userMessage = error.message;
+    } else if (error.message?.includes('Permission denied')) {
+      userMessage = '녹화 권한이 거부되었습니다. 확장 프로그램 권한을 확인해 주세요.';
+    } else {
+      userMessage = '녹화를 시작할 수 없습니다: ' + error.message;
+    }
+
+    showToast(userMessage, 'error');
+    recordingState.isRecording = false;
+    updateRecordButton(false);
+  }
+}
+
+/**
+ * Handle recording result from storage
+ */
+async function handleRecordingResult(result) {
+  // Cleanup timer
+  if (recordingState.durationTimer) {
+    clearInterval(recordingState.durationTimer);
+  }
+  recordingState.isRecording = false;
+  updateRecordButton(false);
+
+  // Clear result from storage
+  await chrome.storage.local.remove('ga4_recording_result');
+
+  if (!result.success) {
+    showToast('녹화 실패: ' + (result.error || '알 수 없는 오류'), 'error');
+    return;
+  }
+
+  try {
+    // Convert base64 back to blob
+    const response = await fetch(result.data);
+    const blob = await response.blob();
+    const duration = result.duration || Math.round((Date.now() - recordingState.startTime) / 1000);
+
+    // Store blob for modal
+    recordingState.currentBlob = blob;
+
+    // Auto-save recording and show QA modal (no confirmation dialog)
+    await autoSaveRecording(blob, duration);
+    showQAReportModal(blob, recordingState.capturedEvents, duration);
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to process recording:', error);
+    showToast('녹화 처리 중 오류가 발생했습니다.', 'error');
+  }
+}
+
+/**
+ * Stop recording
+ */
+function stopRecording() {
+  if (recordingState.isRecording) {
+    // Set flag to indicate intentional stop (prevents "cancelled" message)
+    recordingState.isStopping = true;
+
+    // If using the new recording tab approach
+    if (recordingState.recordingTabId) {
+      // Send stop message to recording tab
+      chrome.tabs.sendMessage(recordingState.recordingTabId, { name: 'stopRecording' }, () => {
+        // Ignore errors if tab was already closed
+        if (chrome.runtime.lastError) {
+          console.log('Recording tab may have been closed:', chrome.runtime.lastError.message);
+        }
+      });
+    }
+    // Legacy approach with mediaRecorder
+    else if (recordingState.mediaRecorder) {
+      recordingState.mediaRecorder.stop();
+    }
+
+    recordingState.isRecording = false;
+    updateRecordButton(false);
+  }
+}
+
+/**
+ * Capture events during recording
+ */
+function captureEventDuringRecording(request) {
+  if (!recordingState.isRecording || !request.parsed?.events) return;
+
+  const elapsed = Date.now() - recordingState.startTime;
+
+  request.parsed.events.forEach(event => {
+    recordingState.capturedEvents.push({
+      timestamp: elapsed,
+      eventName: event.name,
+      params: event.params,
+      url: request.url,
+      products: request.parsed.products,
+      common: request.parsed.common  // cid, sid, cu, ta, etc.
+    });
+  });
+}
+
+/**
+ * Update record button UI - show/hide start/stop buttons
+ */
+function updateRecordButton(isRecording) {
+  if (isRecording) {
+    // Hide start button, show stop button
+    if (elements.btnRecordStart) elements.btnRecordStart.style.display = 'none';
+    if (elements.btnRecordStop) {
+      elements.btnRecordStop.style.display = 'flex';
+      if (elements.recordTimer) elements.recordTimer.textContent = '0:00';
+    }
+  } else {
+    // Show start button, hide stop button
+    if (elements.btnRecordStart) elements.btnRecordStart.style.display = 'flex';
+    if (elements.btnRecordStop) elements.btnRecordStop.style.display = 'none';
+  }
+}
+
+/**
+ * Update recording timer display
+ */
+function updateRecordingTimer(seconds) {
+  if (!elements.recordTimer) return;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  elements.recordTimer.textContent = `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+
+/**
+ * Auto-save recording to IndexedDB
+ */
+async function autoSaveRecording(blob, duration) {
+  const id = generateRecordingId();
+  const recording = {
+    id,
+    videoBlob: blob,
+    createdAt: Date.now(),
+    duration,
+    capturedEvents: [...recordingState.capturedEvents],
+    status: 'saved',
+    issue: null,
+    environment: {
+      url: requests.length > 0 ? requests[requests.length - 1].url : '',
+      measurementId: currentSchema?.containerId || '',
+      userAgent: navigator.userAgent
+    }
+  };
+
+  try {
+    await saveRecording(recording);
+    await updateRecordingListCount();
+    console.log('[GA4 Capture] Recording saved:', id);
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to save recording:', error);
+    showToast('녹화 저장에 실패했습니다.', 'error');
+  }
+}
+
+/**
+ * Update recording list count in button
+ */
+async function updateRecordingListCount() {
+  if (!elements.recordingCount) return;
+
+  try {
+    const recordings = await getAllRecordings();
+    elements.recordingCount.textContent = `(${recordings.length})`;
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to get recording count:', error);
+    elements.recordingCount.textContent = '(0)';
+  }
+}
+
+/**
+ * Show QA Report Modal
+ */
+function showQAReportModal(blob, capturedEvents, duration) {
+  if (!elements.qaReportModal) return;
+
+  // Save modal context for later use
+  currentQAContext.capturedEvents = capturedEvents;
+  currentQAContext.recordingId = null;  // New recording
+
+  // Set video preview
+  if (elements.qaPreviewVideo && blob) {
+    const blobUrl = URL.createObjectURL(blob);
+    elements.qaPreviewVideo.src = blobUrl;
+  }
+
+  // Set duration
+  if (elements.qaDuration) {
+    elements.qaDuration.textContent = formatDuration(duration || 0);
+  }
+
+  // Populate event select dropdown
+  populateEventSelect(capturedEvents);
+
+  // Populate events table
+  populateEventsTable(capturedEvents);
+
+  // Reset form fields
+  if (elements.qaSummary) elements.qaSummary.value = '';
+  if (elements.qaCurrentBehavior) elements.qaCurrentBehavior.value = '';
+  if (elements.qaExpectedBehavior) elements.qaExpectedBehavior.value = '';
+  if (elements.qaVerificationSteps) elements.qaVerificationSteps.value = '';
+
+  // Reset severity to medium
+  const mediumRadio = document.querySelector('input[name="severity"][value="medium"]');
+  if (mediumRadio) mediumRadio.checked = true;
+
+  // Show modal
+  elements.qaReportModal.classList.add('visible');
+}
+
+/**
+ * Populate event select dropdown with captured events
+ * Shows each event with index to distinguish same-named events
+ */
+function populateEventSelect(capturedEvents) {
+  if (!elements.qaEventName) return;
+
+  elements.qaEventName.innerHTML = '<option value="">-- 이벤트 선택 --</option>';
+
+  // Show each event individually with index (not deduplicated by name)
+  capturedEvents.forEach((event, index) => {
+    const option = document.createElement('option');
+    // Store index as value to uniquely identify the event
+    option.value = index;
+    // Display format: "#1 page_view (0:05)" - index, name, timestamp
+    const timeStr = formatTimestamp(event.timestamp);
+    option.textContent = `#${index + 1} ${event.eventName} (${timeStr})`;
+    elements.qaEventName.appendChild(option);
+  });
+}
+
+/**
+ * Populate events table in QA modal
+ */
+function populateEventsTable(capturedEvents) {
+  if (!elements.qaEventsTable) return;
+
+  const tbody = elements.qaEventsTable.querySelector('tbody');
+  if (!tbody) return;
+
+  tbody.innerHTML = '';
+
+  capturedEvents.forEach((event, index) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${index + 1}</td>
+      <td>${formatTimestamp(event.timestamp)}</td>
+      <td>${escapeHtml(event.eventName || 'Unknown')}</td>
+      <td title="${escapeHtml(event.url || '')}">${truncateUrl(event.url)}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+/**
+ * Close QA Modal
+ */
+function closeQAModal() {
+  if (!elements.qaReportModal) return;
+
+  // Clear modal context
+  currentQAContext.capturedEvents = [];
+  currentQAContext.recordingId = null;
+
+  // Revoke video URL
+  if (elements.qaPreviewVideo && elements.qaPreviewVideo.src) {
+    URL.revokeObjectURL(elements.qaPreviewVideo.src);
+    elements.qaPreviewVideo.src = '';
+  }
+
+  elements.qaReportModal.classList.remove('visible');
+}
+
+/**
+ * Save QA Report (metadata only)
+ */
+async function saveQAReport() {
+  const issue = collectQAFormData();
+  if (!issue) return;
+
+  try {
+    // Get most recent recording
+    const recordings = await getAllRecordings();
+    if (recordings.length === 0) {
+      showToast('저장된 녹화를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    const latestRecording = recordings[0];
+    await updateRecording(latestRecording.id, { issue });
+
+    showToast('QA 정보가 저장되었습니다.');
+    closeQAModal();
+    await updateRecordingListCount();
+
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to save QA report:', error);
+    showToast('저장에 실패했습니다.', 'error');
+  }
+}
+
+/**
+ * Export QA Report as ZIP
+ */
+async function exportQAReport() {
+  const issue = collectQAFormData();
+  if (!issue) return;
+
+  try {
+    // Get most recent recording
+    const recordings = await getAllRecordings();
+    if (recordings.length === 0) {
+      showToast('저장된 녹화를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    const latestRecording = recordings[0];
+
+    // Update issue data
+    await updateRecording(latestRecording.id, { issue, status: 'exported' });
+
+    // Get updated recording
+    const updatedRecording = await getRecording(latestRecording.id);
+
+    // Build report object
+    const report = {
+      id: updatedRecording.id,
+      createdAt: updatedRecording.createdAt,
+      duration: updatedRecording.duration,
+      videoBlob: updatedRecording.videoBlob,
+      issue: updatedRecording.issue,
+      capturedEvents: updatedRecording.capturedEvents || [],
+      environment: updatedRecording.environment || {}
+    };
+
+    // Export as ZIP
+    const result = await exportQAReportAsZip(report);
+
+    showToast(`ZIP이 다운로드되었습니다: ${result.filename}`);
+    closeQAModal();
+    await updateRecordingListCount();
+
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to export QA report:', error);
+    showToast('Export에 실패했습니다: ' + error.message, 'error');
+  }
+}
+
+/**
+ * Collect QA form data
+ */
+function collectQAFormData() {
+  const eventIndexStr = elements.qaEventName?.value;
+  const summary = elements.qaSummary?.value?.trim();
+  const currentBehavior = elements.qaCurrentBehavior?.value?.trim();
+  const expectedBehavior = elements.qaExpectedBehavior?.value?.trim();
+  const verificationSteps = elements.qaVerificationSteps?.value?.trim();
+  const severity = document.querySelector('input[name="severity"]:checked')?.value || 'medium';
+
+  // Validate required fields
+  if (eventIndexStr === '' || eventIndexStr === undefined) {
+    showToast('이벤트를 선택해주세요.', 'warning');
+    return null;
+  }
+
+  if (!summary) {
+    showToast('이슈 요약을 입력해주세요.', 'warning');
+    return null;
+  }
+
+  // Parse event index and get event name from context's captured events
+  const eventIndex = parseInt(eventIndexStr, 10);
+  const selectedEvent = currentQAContext.capturedEvents[eventIndex];
+  const eventName = selectedEvent?.eventName || 'Unknown';
+
+  return {
+    eventName,
+    eventIndex,  // Store index for exact event identification
+    summary,
+    severity,
+    currentBehavior: currentBehavior || '',
+    expectedBehavior: expectedBehavior || '',
+    verificationSteps: verificationSteps ? verificationSteps.split('\n').filter(s => s.trim()) : []
+  };
+}
+
+/**
+ * Show Recording List Modal
+ */
+async function showRecordingListModal() {
+  if (!elements.recordingListModal) {
+    console.error('[GA4 Capture] recordingListModal element not found!');
+    return;
+  }
+
+  try {
+    await renderRecordingList();
+    elements.recordingListModal.classList.add('visible');
+  } catch (error) {
+    console.error('[GA4 Capture] Error showing recording list modal:', error);
+  }
+}
+
+/**
+ * Close Recording List Modal
+ */
+function closeRecordingListModal() {
+  if (!elements.recordingListModal) return;
+  elements.recordingListModal.classList.remove('visible');
+}
+
+// Selected recordings for batch export
+let selectedRecordings = new Set();
+
+/**
+ * Update selection UI (count, buttons, etc.)
+ */
+function updateSelectionUI() {
+  const count = selectedRecordings.size;
+
+  // Update selected count
+  if (elements.selectedCount) {
+    elements.selectedCount.textContent = count;
+  }
+
+  // Show/hide footer based on selection
+  if (elements.recordingListFooter) {
+    elements.recordingListFooter.style.display = count > 0 ? 'flex' : 'none';
+  }
+
+  // Enable/disable export button
+  if (elements.btnExportSelected) {
+    elements.btnExportSelected.disabled = count === 0;
+  }
+
+  // Update select all checkbox state
+  if (elements.recordingSelectAll) {
+    const allCheckboxes = elements.recordingListContent.querySelectorAll('.recording-checkbox input');
+    const allChecked = allCheckboxes.length > 0 &&
+                       Array.from(allCheckboxes).every(cb => cb.checked);
+    const someChecked = Array.from(allCheckboxes).some(cb => cb.checked);
+
+    elements.recordingSelectAll.checked = allChecked;
+    elements.recordingSelectAll.indeterminate = someChecked && !allChecked;
+  }
+
+  // Update item visual state
+  elements.recordingListContent.querySelectorAll('.recording-list-item').forEach(item => {
+    const id = item.dataset.id;
+    if (selectedRecordings.has(id)) {
+      item.classList.add('selected');
+    } else {
+      item.classList.remove('selected');
+    }
+  });
+}
+
+/**
+ * Toggle recording selection
+ */
+function toggleRecordingSelection(id, checked) {
+  if (checked) {
+    selectedRecordings.add(id);
+  } else {
+    selectedRecordings.delete(id);
+  }
+  updateSelectionUI();
+}
+
+/**
+ * Select/deselect all recordings
+ */
+function toggleSelectAll(checked) {
+  const checkboxes = elements.recordingListContent.querySelectorAll('.recording-checkbox input');
+  checkboxes.forEach(cb => {
+    cb.checked = checked;
+    const id = cb.dataset.id;
+    if (checked) {
+      selectedRecordings.add(id);
+    } else {
+      selectedRecordings.delete(id);
+    }
+  });
+  updateSelectionUI();
+}
+
+/**
+ * Export selected recordings as combined ZIP
+ */
+async function exportSelectedRecordings() {
+  if (selectedRecordings.size === 0) {
+    showToast('선택된 녹화가 없습니다.', 'error');
+    return;
+  }
+
+  try {
+    showToast(`${selectedRecordings.size}개 녹화 내보내기 준비 중...`, 'info');
+
+    // Get all selected recordings from IndexedDB
+    const recordings = [];
+    for (const id of selectedRecordings) {
+      const recording = await getRecording(id);
+      if (recording) {
+        recordings.push(recording);
+      }
+    }
+
+    if (recordings.length === 0) {
+      showToast('녹화 데이터를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    // Sort by creation time
+    recordings.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+    // Export as combined ZIP
+    await exportMultipleRecordingsAsZip(recordings);
+
+    showToast(`${recordings.length}개 녹화가 ZIP으로 내보내기 완료!`, 'success');
+
+    // Clear selection after export
+    selectedRecordings.clear();
+    updateSelectionUI();
+    if (elements.recordingSelectAll) {
+      elements.recordingSelectAll.checked = false;
+    }
+    document.querySelectorAll('.recording-checkbox input').forEach(cb => {
+      cb.checked = false;
+    });
+    document.querySelectorAll('.recording-list-item').forEach(item => {
+      item.classList.remove('selected');
+    });
+
+  } catch (error) {
+    console.error('Export failed:', error);
+    showToast(`내보내기 실패: ${error.message}`, 'error');
+  }
+}
+
+/**
+ * Update storage info display
+ */
+async function updateStorageInfo() {
+  try {
+    const stats = await getStorageStats();
+
+    if (elements.storageCount) {
+      elements.storageCount.textContent = stats.count;
+    }
+    if (elements.storageUsed) {
+      elements.storageUsed.textContent = stats.totalSizeMB;
+    }
+    if (elements.storageMax) {
+      elements.storageMax.textContent = stats.maxStorageMB;
+    }
+    if (elements.storageBarFill) {
+      const percentage = Math.min((stats.totalSizeMB / stats.maxStorageMB) * 100, 100);
+      elements.storageBarFill.style.width = `${percentage}%`;
+
+      // Update bar color based on usage
+      elements.storageBarFill.classList.remove('warning', 'danger');
+      if (percentage >= 90) {
+        elements.storageBarFill.classList.add('danger');
+      } else if (percentage >= 70) {
+        elements.storageBarFill.classList.add('warning');
+      }
+    }
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to get storage stats:', error);
+  }
+}
+
+/**
+ * Render recording list
+ */
+async function renderRecordingList() {
+  if (!elements.recordingListContent) return;
+
+  // Reset selection when rendering
+  selectedRecordings.clear();
+
+  // Update storage info
+  await updateStorageInfo();
+
+  try {
+    const recordings = await getAllRecordings();
+
+    if (recordings.length === 0) {
+      // Show empty state, hide content and footer
+      if (elements.recordingListEmpty) {
+        elements.recordingListEmpty.style.display = 'block';
+      }
+      if (elements.recordingListFooter) {
+        elements.recordingListFooter.style.display = 'none';
+      }
+      elements.recordingListContent.style.display = 'none';
+      elements.recordingListContent.innerHTML = '';
+      return;
+    }
+
+    // Hide empty state, show content
+    if (elements.recordingListEmpty) {
+      elements.recordingListEmpty.style.display = 'none';
+    }
+    elements.recordingListContent.style.display = 'block';
+
+    let html = '';
+    for (const rec of recordings) {
+      const statusClass = rec.status === 'exported' ? 'status-exported' :
+                          rec.issue ? 'status-meta' : 'status-video';
+      const statusText = rec.status === 'exported' ? 'ZIP 완료' :
+                         rec.issue ? '메타 있음' : '영상만';
+
+      html += `
+        <div class="recording-list-item" data-id="${rec.id}">
+          <div class="recording-checkbox">
+            <input type="checkbox" data-id="${rec.id}" title="선택">
+          </div>
+          <div class="recording-item-content">
+            <div class="recording-item-header">
+              <span class="recording-item-title">📹 ${new Date(rec.createdAt).toLocaleString('ko-KR')}</span>
+              <span class="recording-item-status ${statusClass}">${statusText}</span>
+            </div>
+            <div class="recording-item-meta">
+              ${rec.issue ? `<span class="recording-item-event">🏷️ ${escapeHtml(rec.issue.eventName)}</span>` : ''}
+              ${rec.issue?.severity ? `<span class="severity-badge severity-${rec.issue.severity}">${rec.issue.severity}</span>` : ''}
+              <span>${formatDuration(rec.duration || 0)}</span>
+              <span>${(rec.capturedEvents?.length || 0)}개 이벤트</span>
+            </div>
+            ${rec.issue?.summary ? `<div class="recording-item-summary">${escapeHtml(rec.issue.summary)}</div>` : ''}
+            <div class="recording-item-actions">
+              <button class="btn btn-sm btn-play" data-id="${rec.id}" title="재생">▶ 재생</button>
+              <button class="btn btn-sm btn-edit" data-id="${rec.id}" title="편집">✏️ 편집</button>
+              <button class="btn btn-sm btn-delete" data-id="${rec.id}" title="삭제">🗑️</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    elements.recordingListContent.innerHTML = html;
+
+    // Add checkbox event listeners
+    elements.recordingListContent.querySelectorAll('.recording-checkbox input').forEach(cb => {
+      cb.addEventListener('change', (e) => {
+        e.stopPropagation();
+        toggleRecordingSelection(cb.dataset.id, cb.checked);
+      });
+    });
+
+    // Add click on row to toggle checkbox
+    elements.recordingListContent.querySelectorAll('.recording-list-item').forEach(item => {
+      item.addEventListener('click', (e) => {
+        // Don't toggle if clicking on buttons or checkbox itself
+        if (e.target.closest('button') || e.target.closest('.recording-checkbox')) return;
+        const cb = item.querySelector('.recording-checkbox input');
+        if (cb) {
+          cb.checked = !cb.checked;
+          toggleRecordingSelection(item.dataset.id, cb.checked);
+        }
+      });
+    });
+
+    // Add button event listeners
+    elements.recordingListContent.querySelectorAll('.btn-play').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        playRecording(btn.dataset.id);
+      });
+    });
+
+    elements.recordingListContent.querySelectorAll('.btn-edit').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        editRecording(btn.dataset.id);
+      });
+    });
+
+    elements.recordingListContent.querySelectorAll('.btn-delete').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        confirmDeleteRecording(btn.dataset.id);
+      });
+    });
+
+    // Reset select all checkbox
+    if (elements.recordingSelectAll) {
+      elements.recordingSelectAll.checked = false;
+      elements.recordingSelectAll.indeterminate = false;
+    }
+
+    updateSelectionUI();
+
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to render recording list:', error);
+    // Show error in content area
+    if (elements.recordingListEmpty) {
+      elements.recordingListEmpty.style.display = 'none';
+    }
+    if (elements.recordingListFooter) {
+      elements.recordingListFooter.style.display = 'none';
+    }
+    elements.recordingListContent.style.display = 'block';
+    elements.recordingListContent.innerHTML = `
+      <div class="recording-list-error">
+        <p>녹화 목록을 불러오는데 실패했습니다.</p>
+        <p style="font-size: 12px; color: #999;">${error.message}</p>
+      </div>
+    `;
+  }
+}
+
+/**
+ * Play recording in video player modal
+ */
+async function playRecording(recordingId) {
+  try {
+    const recording = await getRecording(recordingId);
+    if (!recording || !recording.videoBlob) {
+      showToast('비디오를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    // Store current recording ID for edit/export
+    elements.videoPlayerModal.dataset.recordingId = recordingId;
+
+    // Set video source
+    const blobUrl = URL.createObjectURL(recording.videoBlob);
+    if (elements.videoPlayerVideo) {
+      elements.videoPlayerVideo.src = blobUrl;
+    }
+
+    // Set title
+    if (elements.videoPlayerTitle) {
+      elements.videoPlayerTitle.textContent = new Date(recording.createdAt).toLocaleString('ko-KR');
+    }
+
+    // Set meta info
+    if (elements.videoPlayerMeta) {
+      const issue = recording.issue;
+      elements.videoPlayerMeta.innerHTML = issue
+        ? `🏷️ ${escapeHtml(issue.eventName)} | <span class="severity-badge severity-${issue.severity}">${issue.severity}</span> | ${escapeHtml(issue.summary || '')}`
+        : `📹 ${formatDuration(recording.duration || 0)} | ${(recording.capturedEvents?.length || 0)}개 이벤트`;
+    }
+
+    // Show modal
+    elements.videoPlayerModal.classList.add('visible');
+
+    // Close recording list modal
+    closeRecordingListModal();
+
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to play recording:', error);
+    showToast('비디오 재생에 실패했습니다.', 'error');
+  }
+}
+
+/**
+ * Close video player modal
+ */
+function closeVideoPlayerModal() {
+  if (!elements.videoPlayerModal) return;
+
+  // Stop and clear video
+  if (elements.videoPlayerVideo) {
+    elements.videoPlayerVideo.pause();
+    if (elements.videoPlayerVideo.src) {
+      URL.revokeObjectURL(elements.videoPlayerVideo.src);
+    }
+    elements.videoPlayerVideo.src = '';
+  }
+
+  elements.videoPlayerModal.classList.remove('visible');
+}
+
+/**
+ * Edit recording from video player
+ */
+async function editCurrentRecording() {
+  const recordingId = elements.videoPlayerModal?.dataset?.recordingId;
+  if (!recordingId) return;
+
+  closeVideoPlayerModal();
+  await editRecording(recordingId);
+}
+
+/**
+ * Export recording from video player
+ */
+async function exportCurrentRecording() {
+  const recordingId = elements.videoPlayerModal?.dataset?.recordingId;
+  if (!recordingId) return;
+
+  closeVideoPlayerModal();
+  await exportRecordingZip(recordingId);
+}
+
+/**
+ * Edit recording metadata
+ */
+async function editRecording(recordingId) {
+  try {
+    const recording = await getRecording(recordingId);
+    if (!recording) {
+      showToast('녹화를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    // Store recording ID for save
+    elements.qaReportModal.dataset.recordingId = recordingId;
+
+    // Save modal context for collectQAFormData
+    currentQAContext.capturedEvents = recording.capturedEvents || [];
+    currentQAContext.recordingId = recordingId;
+
+    // Set video preview
+    if (elements.qaPreviewVideo && recording.videoBlob) {
+      const blobUrl = URL.createObjectURL(recording.videoBlob);
+      elements.qaPreviewVideo.src = blobUrl;
+    }
+
+    // Set duration
+    if (elements.qaDuration) {
+      elements.qaDuration.textContent = formatDuration(recording.duration || 0);
+    }
+
+    // Populate event select
+    populateEventSelect(recording.capturedEvents || []);
+
+    // Populate events table
+    populateEventsTable(recording.capturedEvents || []);
+
+    // Fill in existing issue data
+    const issue = recording.issue || {};
+    // Use eventIndex if available, fallback to finding by eventName for backward compatibility
+    if (elements.qaEventName) {
+      if (issue.eventIndex !== undefined && issue.eventIndex !== null) {
+        elements.qaEventName.value = issue.eventIndex;
+      } else if (issue.eventName) {
+        // Legacy data: find index by event name
+        const capturedEvents = recording.capturedEvents || [];
+        const foundIndex = capturedEvents.findIndex(e => e.eventName === issue.eventName);
+        elements.qaEventName.value = foundIndex >= 0 ? foundIndex : '';
+      }
+    }
+    if (elements.qaSummary) elements.qaSummary.value = issue.summary || '';
+    if (elements.qaCurrentBehavior) elements.qaCurrentBehavior.value = issue.currentBehavior || '';
+    if (elements.qaExpectedBehavior) elements.qaExpectedBehavior.value = issue.expectedBehavior || '';
+    if (elements.qaVerificationSteps) {
+      elements.qaVerificationSteps.value = (issue.verificationSteps || []).join('\n');
+    }
+
+    // Set severity
+    const severityRadio = document.querySelector(`input[name="severity"][value="${issue.severity || 'medium'}"]`);
+    if (severityRadio) severityRadio.checked = true;
+
+    // Close list modal and show QA modal
+    closeRecordingListModal();
+    elements.qaReportModal.classList.add('visible');
+
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to edit recording:', error);
+    showToast('녹화 편집에 실패했습니다.', 'error');
+  }
+}
+
+/**
+ * Export recording as ZIP
+ */
+async function exportRecordingZip(recordingId) {
+  try {
+    const recording = await getRecording(recordingId);
+    if (!recording) {
+      showToast('녹화를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    // Check if issue data exists
+    if (!recording.issue) {
+      showToast('먼저 QA 정보를 입력해주세요.', 'warning');
+      await editRecording(recordingId);
+      return;
+    }
+
+    // Update status
+    await updateRecording(recordingId, { status: 'exported' });
+
+    // Build report object
+    const report = {
+      id: recording.id,
+      createdAt: recording.createdAt,
+      duration: recording.duration,
+      videoBlob: recording.videoBlob,
+      issue: recording.issue,
+      capturedEvents: recording.capturedEvents || [],
+      environment: recording.environment || {}
+    };
+
+    // Export as ZIP
+    const result = await exportQAReportAsZip(report);
+
+    showToast(`ZIP이 다운로드되었습니다: ${result.filename}`);
+    await renderRecordingList();
+
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to export recording:', error);
+    showToast('Export에 실패했습니다: ' + error.message, 'error');
+  }
+}
+
+/**
+ * Confirm delete recording
+ */
+async function confirmDeleteRecording(recordingId) {
+  if (!confirm('이 녹화를 삭제하시겠습니까?')) return;
+
+  try {
+    await deleteRecording(recordingId);
+    showToast('녹화가 삭제되었습니다.');
+    await renderRecordingList();
+    await updateRecordingListCount();
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to delete recording:', error);
+    showToast('삭제에 실패했습니다.', 'error');
+  }
+}
+
+/**
+ * Confirm clear all recordings
+ */
+async function confirmClearAllRecordings() {
+  if (!confirm('모든 녹화를 삭제하시겠습니까?\n이 작업은 되돌릴 수 없습니다.')) return;
+
+  try {
+    await clearAllRecordings();
+    showToast('모든 녹화가 삭제되었습니다.');
+    await renderRecordingList();
+    await updateRecordingListCount();
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to clear recordings:', error);
+    showToast('삭제에 실패했습니다.', 'error');
+  }
+}
+
+/**
+ * Show toast notification
+ */
+function showToast(message, type = 'info') {
+  if (!elements.toastContainer) {
+    // Fallback to console
+    console.log(`[Toast ${type}] ${message}`);
+    return;
+  }
+
+  const toast = document.createElement('div');
+  toast.className = `toast toast-${type}`;
+  toast.textContent = message;
+
+  elements.toastContainer.appendChild(toast);
+
+  // Trigger animation
+  setTimeout(() => toast.classList.add('show'), 10);
+
+  // Remove after 3 seconds
+  setTimeout(() => {
+    toast.classList.remove('show');
+    setTimeout(() => toast.remove(), 300);
+  }, 3000);
+}
+
+/**
+ * Escape HTML special characters
+ */
+function escapeHtml(str) {
+  if (!str) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+/**
+ * Truncate URL for display
+ */
+function truncateUrl(url) {
+  if (!url) return '';
+  try {
+    const parsed = new URL(url);
+    const path = parsed.pathname + (parsed.search ? '...' : '');
+    return path.length > 40 ? path.substring(0, 40) + '...' : path;
+  } catch {
+    return url.length > 40 ? url.substring(0, 40) + '...' : url;
   }
 }
 

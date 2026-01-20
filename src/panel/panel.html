@@ -42,6 +42,22 @@
               </button>
             </div>
           </div>
+          <!-- Recording Controls -->
+          <div class="recording-controls">
+            <button id="btn-record-start" class="btn btn-record-start" title="녹화 시작">
+              <span class="record-icon">🔴</span>
+              <span>녹화 시작</span>
+            </button>
+            <button id="btn-record-stop" class="btn btn-record-stop" title="녹화 중지" style="display: none;">
+              <span class="stop-icon">⏹️</span>
+              <span>중지</span>
+              <span class="record-timer">0:00</span>
+            </button>
+            <button id="btn-recording-list" class="btn" title="Recording List">
+              <span class="icon">&#128203;</span>
+              <span class="recording-count">(0)</span>
+            </button>
+          </div>
         </div>
         <div class="toolbar-center">
           <input type="text" id="filter-input" placeholder="Filter events..." class="filter-input">
@@ -270,6 +286,163 @@
       </div>
     </div>
   </div>
+
+  <!-- QA Report Modal -->
+  <div id="qa-report-modal" class="modal">
+    <div class="modal-content modal-xl">
+      <div class="modal-header">
+        <span>QA 리포트 작성</span>
+        <button class="btn-close" id="qa-modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <!-- Recording Preview -->
+        <div class="qa-preview">
+          <div class="qa-preview-header">
+            <span>녹화 미리보기</span>
+            <span id="qa-duration" class="qa-duration">0:00</span>
+          </div>
+          <video id="qa-preview-video" controls></video>
+        </div>
+
+        <!-- Issue Information Form -->
+        <div class="qa-form">
+          <div class="form-group">
+            <label for="qa-event-name">이벤트 이름*</label>
+            <select id="qa-event-name" class="filter-select">
+              <option value="">-- 이벤트 선택 --</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="qa-summary">이슈 요약*</label>
+            <input type="text" id="qa-summary" class="filter-input" placeholder="간단한 이슈 설명">
+          </div>
+          <div class="form-group">
+            <label for="qa-current-behavior">현재 동작*</label>
+            <textarea id="qa-current-behavior" class="qa-textarea" rows="3" placeholder="현재 발생하는 문제점을 설명하세요"></textarea>
+          </div>
+          <div class="form-group">
+            <label for="qa-expected-behavior">기대 동작*</label>
+            <textarea id="qa-expected-behavior" class="qa-textarea" rows="3" placeholder="정상적으로 동작해야 하는 방식을 설명하세요"></textarea>
+          </div>
+          <div class="form-group">
+            <label for="qa-verification-steps">수정 후 확인 방법</label>
+            <textarea id="qa-verification-steps" class="qa-textarea" rows="4" placeholder="1. 첫 번째 단계&#10;2. 두 번째 단계&#10;3. 세 번째 단계"></textarea>
+          </div>
+          <div class="form-group">
+            <label>심각도</label>
+            <div class="severity-options">
+              <label class="severity-option">
+                <input type="radio" name="qa-severity" value="low">
+                <span class="severity-label severity-low">낮음</span>
+              </label>
+              <label class="severity-option">
+                <input type="radio" name="qa-severity" value="medium" checked>
+                <span class="severity-label severity-medium">중간</span>
+              </label>
+              <label class="severity-option">
+                <input type="radio" name="qa-severity" value="high">
+                <span class="severity-label severity-high">높음</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Captured Events -->
+        <div class="qa-events">
+          <div class="qa-events-header">
+            <span>녹화 중 캡처된 이벤트</span>
+            <span id="qa-events-count" class="count-badge">0건</span>
+          </div>
+          <div class="qa-events-table-wrapper">
+            <table class="qa-events-table" id="qa-events-table">
+              <thead>
+                <tr>
+                  <th class="col-issue"></th>
+                  <th class="col-time">시간</th>
+                  <th class="col-event">이벤트</th>
+                  <th class="col-params">파라미터 요약</th>
+                </tr>
+              </thead>
+              <tbody id="qa-events-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-qa-cancel" class="btn">취소</button>
+        <button id="btn-qa-save" class="btn btn-secondary">💾 저장 (나중에 내보내기)</button>
+        <button id="btn-qa-export" class="btn btn-primary">📦 ZIP 바로 내보내기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Recording List Modal -->
+  <div id="recording-list-modal" class="modal">
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <span>녹화 목록</span>
+        <div class="modal-header-actions">
+          <label class="select-all-label">
+            <input type="checkbox" id="recording-select-all" title="전체 선택">
+            <span>전체</span>
+          </label>
+          <button id="btn-clear-recordings" class="btn btn-sm btn-danger" title="모두 삭제">삭제</button>
+          <button class="btn-close" id="recording-list-close">&times;</button>
+        </div>
+      </div>
+      <div id="storage-info-bar" class="storage-info-bar">
+        <div class="storage-text">
+          <span id="storage-count">0</span>개 녹화 ·
+          <span id="storage-used">0</span>MB / <span id="storage-max">500</span>MB 사용
+        </div>
+        <div class="storage-bar-container">
+          <div id="storage-bar-fill" class="storage-bar-fill" style="width: 0%;"></div>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="recording-list-empty" class="empty-state" style="position: relative; top: auto; left: auto; transform: none;">
+          <div class="empty-icon">&#127909;</div>
+          <div class="empty-title">녹화 목록이 비어있습니다</div>
+          <div class="empty-subtitle">녹화 버튼을 클릭하여 화면을 녹화하세요</div>
+        </div>
+        <div id="recording-list-content" class="recording-list-content" style="display: none;"></div>
+      </div>
+      <div class="modal-footer" id="recording-list-footer" style="display: none;">
+        <div class="selection-info">
+          <span id="selected-count">0</span>개 선택됨
+        </div>
+        <div class="footer-actions">
+          <button id="btn-export-selected" class="btn btn-primary" disabled>
+            📦 선택 항목 ZIP 내보내기
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Video Player Modal -->
+  <div id="video-player-modal" class="modal">
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <span id="video-player-title">녹화 재생</span>
+        <button class="btn-close" id="video-player-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="video-player-container">
+          <video id="video-player" controls></video>
+        </div>
+        <div id="video-player-meta" class="video-player-meta"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-video-show-folder" class="btn">폴더에서 보기</button>
+        <button id="btn-video-edit-meta" class="btn">메타데이터 편집</button>
+        <button id="btn-video-export-zip" class="btn btn-primary">ZIP 내보내기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast-container" class="toast-container"></div>
 
   <!-- Libraries -->
   <script src="../libs/xlsx.mini.min.js"></script>

@@ -1191,3 +1191,185 @@ function createAllEventsSheetData(requests) {
 
   return rows;
 }
+
+// ============================================================
+// QA Export Utilities - Shared functions for qa-export.js
+// ============================================================
+
+/**
+ * Build event columns for QA export (base + params + items)
+ * @param {Array} events - capturedEvents from QA recording
+ * @returns {Object} { paramColumns, itemProperties, maxItemCount }
+ */
+export function buildEventColumnsForQA(events) {
+  const excludeParams = new Set(['items', 'ecommerce']);
+
+  // Collect all unique parameter names
+  const paramSet = new Set();
+  events.forEach(event => {
+    if (event.params) {
+      Object.keys(event.params).forEach(key => {
+        if (!excludeParams.has(key)) {
+          paramSet.add(key);
+        }
+      });
+    }
+  });
+
+  // Also collect ecommerce common params
+  events.forEach(event => {
+    const common = event.common || {};
+    ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'].forEach(key => {
+      if (common[key]) {
+        const names = {
+          'cu': 'currency',
+          'ta': 'transaction_affiliation',
+          'tr': 'transaction_revenue',
+          'ts': 'transaction_shipping',
+          'tt': 'transaction_tax',
+          'tcc': 'coupon_code'
+        };
+        paramSet.add(names[key] || key);
+      }
+    });
+  });
+
+  const paramColumns = Array.from(paramSet).sort();
+
+  // Collect item properties from events (convert to excel-export format)
+  const eventsForItems = events.map(e => ({
+    parsed: { products: e.products || {} }
+  }));
+  const itemProperties = collectItemProperties(eventsForItems);
+  const maxItemCount = getMaxItemCountFromQA(events);
+
+  return { paramColumns, itemProperties, maxItemCount };
+}
+
+/**
+ * Get max item count from QA capturedEvents
+ */
+function getMaxItemCountFromQA(events) {
+  let maxCount = 0;
+  events.forEach(event => {
+    const products = event.products || {};
+    const indices = Object.keys(products).map(k => parseInt(k)).filter(n => !isNaN(n));
+    if (indices.length > 0) {
+      maxCount = Math.max(maxCount, Math.max(...indices));
+    }
+  });
+  return maxCount;
+}
+
+/**
+ * Build event row data for QA export
+ * @param {Object} event - Single capturedEvent from QA recording
+ * @param {Array} paramColumns - Parameter column names
+ * @param {Array} itemProperties - Item property definitions [{key, name}]
+ * @param {number} maxItemCount - Max item count for columns
+ * @returns {Object} Row data object
+ */
+export function buildEventRowDataForQA(event, paramColumns, itemProperties, maxItemCount) {
+  const common = event.common || {};
+  const rowData = {};
+
+  // Base columns
+  rowData.page_location = common.dl || event.url || '';
+  rowData.client_id = common.cid || '';
+  rowData.session_id = common.sid || '';
+
+  // Parameter columns - use getParamValueWithMapping for schema name -> GA4 key mapping
+  paramColumns.forEach(paramName => {
+    const value = getParamValueWithMapping(paramName, event.params || {}, common);
+    rowData[`ep.${paramName}`] = value;
+  });
+
+  // Item columns
+  const products = event.products || {};
+  for (let i = 0; i < maxItemCount; i++) {
+    const product = products[i + 1] || {};
+    itemProperties.forEach(prop => {
+      rowData[`items${i}_${prop.name}`] = getProductFieldValueForExcel(product, prop.key);
+    });
+  }
+
+  return rowData;
+}
+
+/**
+ * Generate all column headers for QA export
+ * @param {Array} paramColumns - Parameter column names
+ * @param {Array} itemProperties - Item property definitions [{key, name}]
+ * @param {number} maxItemCount - Max item count
+ * @returns {Array} Array of column header objects for ExcelJS
+ */
+export function generateQAExcelColumns(paramColumns, itemProperties, maxItemCount) {
+  const columns = [];
+
+  // Base columns (QA-specific)
+  columns.push({ header: '#', key: 'index', width: 5 });
+  columns.push({ header: 'Issue', key: 'issue', width: 8 });
+  columns.push({ header: 'Time', key: 'timestamp', width: 10 });
+  columns.push({ header: 'eventName', key: 'eventName', width: 20 });
+  columns.push({ header: 'page_location', key: 'page_location', width: 40 });
+  columns.push({ header: 'client_id', key: 'client_id', width: 15 });
+  columns.push({ header: 'session_id', key: 'session_id', width: 15 });
+
+  // Parameter columns (ep.xxx)
+  paramColumns.forEach(paramName => {
+    columns.push({ header: `ep.${paramName}`, key: `ep.${paramName}`, width: 15 });
+  });
+
+  // Item columns (items{N}_{property})
+  for (let i = 0; i < maxItemCount; i++) {
+    itemProperties.forEach(prop => {
+      columns.push({ header: `items${i}_${prop.name}`, key: `items${i}_${prop.name}`, width: 15 });
+    });
+  }
+
+  return columns;
+}
+
+/**
+ * Generate combined QA Excel columns (for multiple recordings)
+ */
+export function generateCombinedQAExcelColumns(paramColumns, itemProperties, maxItemCount) {
+  const columns = [];
+
+  // QA-specific meta columns
+  columns.push({ header: 'Recording #', key: 'recordingIndex', width: 12 });
+  columns.push({ header: 'Issue', key: 'issueMarker', width: 8 });
+  columns.push({ header: 'Video Time', key: 'videoTime', width: 12 });
+
+  // Standard columns
+  columns.push({ header: 'eventName', key: 'eventName', width: 20 });
+  columns.push({ header: 'page_location', key: 'page_location', width: 40 });
+  columns.push({ header: 'client_id', key: 'client_id', width: 15 });
+  columns.push({ header: 'session_id', key: 'session_id', width: 15 });
+
+  // Parameter columns (ep.xxx)
+  paramColumns.forEach(paramName => {
+    columns.push({ header: `ep.${paramName}`, key: `ep.${paramName}`, width: 15 });
+  });
+
+  // Item columns (items{N}_{property})
+  for (let i = 0; i < maxItemCount; i++) {
+    itemProperties.forEach(prop => {
+      columns.push({ header: `items${i}_${prop.name}`, key: `items${i}_${prop.name}`, width: 15 });
+    });
+  }
+
+  return columns;
+}
+
+// Export constants and utility functions for qa-export.js
+export {
+  SCHEMA_TO_GA4_COMMON_MAP,
+  ITEM_PROP_NAMES,
+  getItemKeyFromSchemaName,
+  getProductFieldValueForExcel,
+  collectItemProperties,
+  getParamValueWithMapping,
+  formatTimestamp,
+  sanitizeSheetName
+};
