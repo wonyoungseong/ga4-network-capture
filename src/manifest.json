@@ -8,7 +8,11 @@
     "webNavigation",
     "storage",
     "tabs",
-    "alarms"
+    "alarms",
+    "tabCapture",
+    "desktopCapture",
+    "downloads",
+    "downloads.open"
   ],
   "host_permissions": [
     "<all_urls>"

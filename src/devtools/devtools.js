@@ -100,6 +100,9 @@
               console.error('[GA4 Capture] Send message error:', e.message);
             }
           };
+
+          // Provide inspected tab ID to panel for recording
+          panelWindow.GA4Capture.inspectedTabId = chrome.devtools.inspectedWindow.tabId;
         }
       });
 

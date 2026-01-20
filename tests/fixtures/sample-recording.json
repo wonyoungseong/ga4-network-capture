@@ -1,0 +1,112 @@
+{
+  "id": "rec_1705766400000_abc123xyz",
+  "createdAt": 1705766400000,
+  "status": "saved",
+  "duration": 45,
+  "issue": {
+    "eventName": "purchase",
+    "summary": "Purchase event missing currency parameter",
+    "severity": "high",
+    "currentBehavior": "Currency parameter is undefined in the purchase event payload",
+    "expectedBehavior": "Currency parameter should be 'USD' for all US transactions",
+    "verificationSteps": [
+      "Navigate to the product page",
+      "Add item to cart",
+      "Complete checkout",
+      "Verify purchase event in Network tab",
+      "Check that 'currency' parameter equals 'USD'"
+    ]
+  },
+  "capturedEvents": [
+    {
+      "timestamp": 0,
+      "eventName": "page_view",
+      "url": "https://example.com/products",
+      "params": {
+        "page_title": "Products - Example Store",
+        "page_location": "https://example.com/products",
+        "page_referrer": "https://google.com"
+      }
+    },
+    {
+      "timestamp": 5000,
+      "eventName": "view_item",
+      "url": "https://example.com/products/widget-123",
+      "params": {
+        "items": [
+          {
+            "item_id": "SKU-WIDGET-123",
+            "item_name": "Premium Widget",
+            "item_brand": "WidgetCo",
+            "item_category": "Electronics",
+            "price": 49.99,
+            "quantity": 1
+          }
+        ],
+        "value": 49.99
+      }
+    },
+    {
+      "timestamp": 15000,
+      "eventName": "add_to_cart",
+      "url": "https://example.com/products/widget-123",
+      "params": {
+        "items": [
+          {
+            "item_id": "SKU-WIDGET-123",
+            "item_name": "Premium Widget",
+            "price": 49.99,
+            "quantity": 1
+          }
+        ],
+        "value": 49.99
+      }
+    },
+    {
+      "timestamp": 25000,
+      "eventName": "begin_checkout",
+      "url": "https://example.com/checkout",
+      "params": {
+        "items": [
+          {
+            "item_id": "SKU-WIDGET-123",
+            "item_name": "Premium Widget",
+            "price": 49.99,
+            "quantity": 1
+          }
+        ],
+        "value": 49.99,
+        "coupon": ""
+      }
+    },
+    {
+      "timestamp": 40000,
+      "eventName": "purchase",
+      "url": "https://example.com/checkout/confirmation",
+      "params": {
+        "transaction_id": "TXN-2024-001234",
+        "items": [
+          {
+            "item_id": "SKU-WIDGET-123",
+            "item_name": "Premium Widget",
+            "price": 49.99,
+            "quantity": 1
+          }
+        ],
+        "value": 49.99,
+        "tax": 4.50,
+        "shipping": 5.99
+      }
+    }
+  ],
+  "environment": {
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "measurementId": "G-EXAMPLE123",
+    "viewport": {
+      "width": 1920,
+      "height": 1080
+    },
+    "language": "en-US",
+    "platform": "Windows"
+  }
+}

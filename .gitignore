@@ -2,3 +2,17 @@ node_modules/
 ref/
 *.zip
 .DS_Store
+ref_video/
+
+# Test artifacts
+test-results/
+playwright-report/
+playwright/.cache/
+.playwright/
+
+# TypeScript build output
+dist/
+
+# IDE
+.vscode/
+.idea/

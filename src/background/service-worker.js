@@ -31,6 +31,14 @@ const activeVisits = new Map();
 // Pending screenshot captures (waiting for delay)
 const pendingCaptures = new Map();
 
+// Screenshot rate limiter - Chrome limits captureVisibleTab to ~2 calls/second
+const screenshotRateLimiter = {
+  lastCaptureTime: 0,
+  minInterval: 1000,  // Minimum 1 second between captures
+  queue: [],          // Queue of pending captures
+  isProcessing: false
+};
+
 console.log('[GA4 Capture] Service worker loading... timestamp:', Date.now());
 
 // Register webRequest listeners IMMEDIATELY at top level (MV3 requirement)
@@ -380,9 +388,55 @@ chrome.webNavigation.onCompleted.addListener((details) => {
 });
 
 /**
- * Capture screenshot for a tab
+ * Queue screenshot capture with rate limiting
  */
-async function captureScreenshot(tabId, documentId) {
+function captureScreenshot(tabId, documentId) {
+  // Add to queue
+  screenshotRateLimiter.queue.push({ tabId, documentId });
+
+  // Process queue if not already processing
+  if (!screenshotRateLimiter.isProcessing) {
+    processScreenshotQueue();
+  }
+}
+
+/**
+ * Process screenshot queue with rate limiting
+ */
+async function processScreenshotQueue() {
+  if (screenshotRateLimiter.queue.length === 0) {
+    screenshotRateLimiter.isProcessing = false;
+    return;
+  }
+
+  screenshotRateLimiter.isProcessing = true;
+
+  // Calculate wait time
+  const now = Date.now();
+  const timeSinceLastCapture = now - screenshotRateLimiter.lastCaptureTime;
+  const waitTime = Math.max(0, screenshotRateLimiter.minInterval - timeSinceLastCapture);
+
+  if (waitTime > 0) {
+    await new Promise(resolve => setTimeout(resolve, waitTime));
+  }
+
+  // Get next item from queue
+  const { tabId, documentId } = screenshotRateLimiter.queue.shift();
+
+  // Execute capture
+  await executeScreenshotCapture(tabId, documentId);
+
+  // Update last capture time
+  screenshotRateLimiter.lastCaptureTime = Date.now();
+
+  // Process next item in queue
+  processScreenshotQueue();
+}
+
+/**
+ * Execute actual screenshot capture
+ */
+async function executeScreenshotCapture(tabId, documentId) {
   const visit = activeVisits.get(tabId);
 
   // Verify we're still on the same document
@@ -419,6 +473,14 @@ async function captureScreenshot(tabId, documentId) {
   } catch (error) {
     // Silently ignore tab dragging errors - not a real failure
     if (error.message?.includes('Tabs cannot be edited right now')) {
+      return;
+    }
+
+    // Silently ignore rate limit errors - will be retried
+    if (error.message?.includes('MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND')) {
+      console.log('[GA4 Capture] Screenshot rate limited, will retry');
+      // Re-queue with same documentId
+      screenshotRateLimiter.queue.unshift({ tabId, documentId });
       return;
     }
 
