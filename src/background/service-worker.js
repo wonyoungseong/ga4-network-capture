@@ -417,6 +417,11 @@ async function captureScreenshot(tabId, documentId) {
 
     console.log('[GA4 Capture] Screenshot captured for visit:', visit.visitId);
   } catch (error) {
+    // Silently ignore tab dragging errors - not a real failure
+    if (error.message?.includes('Tabs cannot be edited right now')) {
+      return;
+    }
+
     console.error('[GA4 Capture] Screenshot capture failed:', error.message);
 
     // Notify panel about failure
