@@ -1,14 +1,53 @@
 # GA4 Network Capture
 
-Chrome DevTools Extension (Manifest V3) that captures Google Analytics 4 (GA4) network requests in real-time and exports them to CSV. Based on Omnibug's GA4 parsing logic.
+Chrome DevTools Extension (Manifest V3) that captures Google Analytics 4 (GA4) network requests in real-time. Includes GTM schema validation, variable dependency tracing, and QA export functionality.
 
 ## Features
 
+### Core Capture
 - **Real-time Capture**: Automatically captures all GA4 requests (`/g/collect`, `/j/collect`)
 - **Event Parsing**: Decodes GA4 parameters into human-readable format (Omnibug-style)
 - **Batched Events Support**: Properly handles GA4's batched event payloads with indexed parameters
 - **Filtering**: Filter by event name or search text
-- **CSV Export**: Export all captured data to CSV for analysis
+
+### GTM Schema Integration
+- **GTM JSON Upload**: Upload your GTM container JSON to define expected event schemas
+- **Schema Comparison**: Compare expected parameters vs actually collected values
+- **Status Indicators**: Visual indicators for matched, missing, and extra parameters
+- **Common Parameters**: Automatically extracts shared parameters from GA4 Event Settings
+
+### Variable Dependency Tracing
+- **Dependency Chain**: Click the link icon (🔗) next to any parameter to see its variable dependencies
+- **Variable Types Supported**:
+  - JavaScript Variables (`jsm`) - shows full code
+  - DataLayer Variables (`v`) - shows dataLayer path
+  - RegEx Tables (`remm`) - shows pattern mappings
+  - Lookup Tables (`smm`) - shows key-value mappings
+  - Constants (`c`) - shows constant value
+  - Built-in Variables - GTM native variables
+- **Tag Usage**: See which GA4 tags use each variable
+
+### Variable Code Popup
+- **Full Code View**: Click any variable node to see complete code/configuration
+- **Dev Guide**: Copy-ready verification commands for console testing
+- **DataLayer Paths**: Easy-to-copy dataLayer push examples
+- **Mapping Tables**: Full view of RegEx/Lookup table patterns
+
+### Export Options
+- **CSV Export**: Export all captured requests to CSV
+- **Excel Export**: Export with formatted columns and styling
+- **QA Export**: Export schema comparison results (Expected vs Actual)
+
+## Screenshots
+
+### Main Capture Panel
+The main panel shows real-time GA4 requests with expandable event details.
+
+### Schema Tab
+Upload GTM JSON to see expected vs actual parameter comparison with status indicators.
+
+### Variable Tracing
+Click the 🔗 icon to expand the full variable dependency chain.
 
 ## Installation
 
@@ -22,11 +61,29 @@ Chrome DevTools Extension (Manifest V3) that captures Google Analytics 4 (GA4) n
 
 ## Usage
 
+### Basic Capture
 1. Open DevTools (`F12` or `Cmd+Option+I`)
 2. Navigate to the **GA4 Capture** panel
 3. Browse pages with GA4 tracking
 4. View captured requests in real-time
 5. Click **Export CSV** to download data
+
+### GTM Schema Validation
+1. Export your GTM container as JSON from GTM web interface
+2. Click **Upload GTM JSON** button in the panel
+3. Select your GTM container JSON file
+4. Switch to the **Schema** tab
+5. Capture GA4 events - they will be compared against the schema
+6. Green = matched, Red = missing, Yellow = extra parameters
+
+### Variable Dependency Tracing
+1. In Schema tab, find a parameter with a 🔗 icon
+2. Click the 🔗 icon to expand the dependency chain
+3. Click any variable node to see full details
+4. Use the popup to:
+   - View complete variable code
+   - Copy dataLayer verification commands
+   - See which tags use this variable
 
 ## Architecture
 
@@ -36,61 +93,49 @@ Service Worker (background/service-worker.js)
     ↓ chrome.runtime.connect (port messaging)
 DevTools Panel (panel/panel.js)
     ↓ imports
-Utilities (utils/ga4-parser.js, utils/csv-export.js)
+Utilities
+├── ga4-parser.js      # GA4 parameter parser
+├── gtm-parser.js      # GTM container parser & variable tracing
+├── csv-export.js      # CSV export utility
+└── qa-export.js       # QA comparison export
 ```
 
 ### Data Flow
 
-1. `service-worker.js` intercepts requests to `*/g/collect*`, `*/j/collect*` using `webRequest.onBeforeRequest`
+1. `service-worker.js` intercepts requests to `*/g/collect*`, `*/j/collect*`
 2. Requests stored in `capturedRequests` Map (keyed by tabId)
 3. Panel connects via `chrome.runtime.connect` with name `ga4-capture-panel`
 4. Service worker sends `NEW_REQUEST`, `REQUEST_COMPLETED`, `REQUEST_ERROR` messages
 5. Panel parses GA4 parameters using `parseGA4Request()` and renders in table
+6. If GTM schema loaded, compares against expected parameters
 
-### Keep-Alive Mechanism
+## GTM Container Parsing
 
-- Panel sends `PING` every 30s
-- Service worker forces reconnect after 250s
+### Supported Tag Types
+- `gaawe` - GA4 Event tags
+- `googtag` - Google Tag (gtag.js)
 
-## GA4 Request Detection
+### Variable Types Parsed
+| Type | Label | Description |
+|------|-------|-------------|
+| `jsm` | JavaScript | Custom JavaScript variable |
+| `v` | DataLayer | DataLayer variable reader |
+| `remm` | RegEx Table | Regular expression lookup |
+| `smm` | Lookup Table | Simple key-value lookup |
+| `c` | Constant | Static constant value |
+| `gtes` | Event Settings | GA4 Event Settings variable |
+| `builtin` | Built-in | GTM native variables |
 
-| Pattern | Description |
-|---------|-------------|
-| `google-analytics.com/g/collect` | Standard GA4 endpoint |
-| `google-analytics.com/j/collect` | Alternative endpoint |
-| `analytics.google.com/g/collect` | Analytics domain |
+### Dependency Graph
+The extension builds a complete dependency graph from the GTM container:
+- Tracks which variables reference other variables
+- Detects JavaScript global variable references (e.g., `AP_DATA_ENV`)
+- Maps dataLayer key paths
+- Extracts RegEx/Lookup table mappings
 
-**Validation**: GA4_PATTERN regex excludes clarity.ms, transcend.io, doubleclick.net
-
-**Identifier**: `v=2` (GA4 protocol), `tid=G-XXXXXX` (Measurement ID)
-
-## GA4 Parameter Parsing
-
-### Batched Events Example
-
-```
-// POST body:
-en=page_view&ep.page_type=home
-en=scroll&epn.percent_scrolled=90
-
-// Parsed result:
-en[0] = page_view, ep[0].page_type = home
-en[1] = scroll, epn[1].percent_scrolled = 90
-```
-
-### Supported Parameter Patterns
-
-| Pattern | Description |
-|---------|-------------|
-| `en[N]` | Event N Type |
-| `ep[N].param` / `epn[N].param` | Event Parameter (string/number) |
-| `up.prop` / `upn.prop` | User Property (string/number) |
-| `pr1id`, `pr1nm`, `pr1br` | Product attributes |
-| `promo1id`, `promo1nm` | Promotion attributes |
-| `cg1`, `cg2` | Content Groups |
+## GA4 Parameter Reference
 
 ### Key Parameters
-
 | Parameter | Name | Description |
 |-----------|------|-------------|
 | `v` | Protocol Version | Always `2` for GA4 |
@@ -101,8 +146,12 @@ en[1] = scroll, epn[1].percent_scrolled = 90
 | `ep.*` | Event Parameter (text) | Custom dimension |
 | `epn.*` | Event Parameter (number) | Custom metric |
 | `up.*` | User Property (text) | User-scoped dimension |
-| `dl` | Document Location | Page URL |
-| `dt` | Document Title | Page title |
+
+### Ecommerce Parameters
+| Pattern | Description |
+|---------|-------------|
+| `pr1id`, `pr1nm`, `pr1br` | Product attributes |
+| `promo1id`, `promo1nm` | Promotion attributes |
 
 ## Project Structure
 
@@ -116,11 +165,13 @@ src/
 │   └── devtools.js         # Panel registration
 ├── panel/
 │   ├── panel.html          # UI layout
-│   ├── panel.css           # Styles
-│   └── panel.js            # Panel logic
+│   ├── panel.css           # Styles (dark theme)
+│   └── panel.js            # Panel logic & UI components
 ├── utils/
 │   ├── ga4-parser.js       # GA4 parameter parser
-│   └── csv-export.js       # CSV export utility
+│   ├── gtm-parser.js       # GTM container parser
+│   ├── csv-export.js       # CSV export utility
+│   └── qa-export.js        # QA export utility
 └── icons/
     └── icon*.png           # Extension icons
 ```
@@ -128,14 +179,11 @@ src/
 ## Technical Notes
 
 ### Manifest V3 Compatibility
-
-This extension uses Manifest V3 with:
 - Service Worker (not background page)
 - `webRequest` API for non-blocking request capture
-- Module-based JavaScript
+- Module-based JavaScript with ES6 imports
 
 ### Permissions
-
 ```json
 {
   "permissions": ["webRequest", "storage", "tabs"],
@@ -143,24 +191,11 @@ This extension uses Manifest V3 with:
 }
 ```
 
-> **Note**: `<all_urls>` is required because GA4 requests can originate from any website. Filtering is done in the callback using GA4-specific URL patterns.
+> **Note**: `<all_urls>` is required because GA4 requests can originate from any website.
 
-## Current Status
-
-### Completed
-- GA4 network request capture
-- Batched events parsing
-- Real-time UI updates
-- CSV export
-- Filtering (event type, text search)
-- Extension context invalidated error handling
-
-### TODO
-- Tab data isolation verification
-- Performance optimization for high-volume requests
-- Settings page (filter save, column customization)
-- Copy request (cURL, JSON)
-- Dark/Light theme toggle
+### DevTools Limitations
+- Clipboard API is blocked in DevTools panels
+- Copy function shows a modal with pre-selected text for manual Ctrl+C
 
 ## Development
 
@@ -174,6 +209,14 @@ zip -r ga4-network-capture.zip src/
 # Reload after changes
 # Click reload button on chrome://extensions
 ```
+
+## Roadmap
+
+- [ ] Settings persistence (filter preferences)
+- [ ] Column customization
+- [ ] Copy request as cURL/JSON
+- [ ] Light theme option
+- [ ] Performance optimization for high-volume sites
 
 ## License
 

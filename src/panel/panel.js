@@ -6,7 +6,7 @@
 import { parseGA4Request, flattenForCSV, GA4_PARAMS, PARAM_GROUPS } from '../utils/ga4-parser.js';
 import { toCSV, downloadCSV, generateFilename } from '../utils/csv-export.js';
 import { generateExcel, downloadExcel, generateExcelFilename, exportExcelWithImages, exportAsZip } from '../utils/excel-export.js';
-import { parseGTMContainer, compareWithSchema } from '../utils/gtm-parser.js';
+import { parseGTMContainer, compareWithSchema, getAggregatedEventSchema, getVariableTrace, buildDependencyGraph } from '../utils/gtm-parser.js';
 import { SchemaStorage, OptionalParamsStorage, readFileAsText, parseJSONSafely } from '../utils/schema-storage.js';
 import {
   openDB as openScreenshotDB,
@@ -42,6 +42,10 @@ let selectedRequest = null;
 let eventTypes = new Set();
 let currentSchema = null;
 let currentParamSettings = {}; // { _common: {...}, _items: {...}, eventName: {...} }
+
+// Variable trace node data storage (for popup)
+const traceNodeDataMap = new Map();
+let traceNodeIdCounter = 0;
 
 // Visit tracking state
 const visits = new Map(); // visitId -> { screenshotId, url, timestamp, blobUrl, hasScreenshot }
@@ -262,8 +266,9 @@ const elements = {
   qaCurrentBehavior: document.getElementById('qa-current-behavior'),
   qaExpectedBehavior: document.getElementById('qa-expected-behavior'),
   qaVerificationSteps: document.getElementById('qa-verification-steps'),
-  qaSeverityOptions: document.querySelectorAll('input[name="severity"]'),
+  qaSeverityOptions: document.querySelectorAll('input[name="qa-severity"]'),
   qaEventsTable: document.getElementById('qa-events-table'),
+  qaEventsCount: document.getElementById('qa-events-count'),
   btnQaCancel: document.getElementById('btn-qa-cancel'),
   btnQaSave: document.getElementById('btn-qa-save'),
   btnQaExport: document.getElementById('btn-qa-export'),
@@ -339,6 +344,9 @@ async function init() {
 
   // Load saved funnel config
   loadFunnelConfig();
+
+  // Initialize variable code popup
+  initVariableCodePopup();
 
   console.log('[GA4 Capture] Panel initialized, waiting for messages from devtools.js');
 }
@@ -1121,12 +1129,13 @@ function getSchemaMatchInfo(eventName) {
     return { matched: false, status: 'none' };
   }
 
-  const eventSchema = currentSchema.events.find(e => e.eventName === eventName);
-  if (!eventSchema) {
+  // Use aggregated schema from all tags with same eventName
+  const aggregatedSchema = getAggregatedEventSchema(eventName, currentSchema);
+  if (!aggregatedSchema) {
     return { matched: false, status: 'none' };
   }
 
-  return { matched: true, status: 'match', schema: eventSchema };
+  return { matched: true, status: 'match', schema: aggregatedSchema };
 }
 
 /**
@@ -1407,7 +1416,19 @@ const SCHEMA_TO_GA4_COMMON_MAP = {
   'affiliation': 'ta',
   'value': 'tr',  // Transaction Revenue
   'shipping': 'ts',
-  'tax': 'tt'
+  'tax': 'tt',
+  // Campaign parameters
+  'campaign_id': 'ci',
+  'campaign_name': 'cn',
+  'campaign_source': 'cs',
+  'campaign_medium': 'cm',
+  'campaign_keyword': 'ck',
+  'campaign_content': 'cc',
+  'campaign': 'cn',       // Alias for campaign_name
+  'source': 'cs',         // Alias for campaign_source
+  'medium': 'cm',         // Alias for campaign_medium
+  'gclid': 'gclid',       // Google AdWords ID
+  'dclid': 'dclid'        // Google Display Ads ID
 };
 
 /**
@@ -1615,7 +1636,8 @@ function analyzeParams(schemaParams, actualParams, ga4Common, excludeFromExtra =
         value: found.value,
         expected: sp.value,
         status: 'present',
-        paramStatus: savedStatus // Keep status even if present for display purposes
+        paramStatus: savedStatus, // Keep status even if present for display purposes
+        variableTrace: sp.variableTrace || null // Preserve variable trace from schema
       });
       collected++;
     } else {
@@ -1624,7 +1646,8 @@ function analyzeParams(schemaParams, actualParams, ga4Common, excludeFromExtra =
         value: '',
         expected: sp.value,
         status: 'missing',
-        paramStatus: savedStatus // 'optional' or 'excluded' or null (required)
+        paramStatus: savedStatus, // 'optional' or 'excluded' or null (required)
+        variableTrace: sp.variableTrace || null // Preserve variable trace from schema
       });
     }
   });
@@ -1643,7 +1666,7 @@ function analyzeParams(schemaParams, actualParams, ga4Common, excludeFromExtra =
 
 /**
  * Analyze items against schema
- * @param {Array} itemsSchema - Expected item properties from schema
+ * @param {Array} itemsSchema - Expected item properties from schema (can be strings or objects with name/source/variableTrace)
  * @param {Object} products - Products data from parsed request
  * @param {Object} paramSettings - Saved param settings for this event
  */
@@ -1652,41 +1675,68 @@ function analyzeItems(itemsSchema, products, paramSettings = {}) {
   let collected = 0;
   let total = 0;
 
-  if (itemsSchema.length === 0) {
+  if (!itemsSchema || itemsSchema.length === 0) {
     return { collected: 0, total: 0, products: [], schema: [] };
   }
+
+  // Normalize schema to always have objects with name property
+  const normalizedSchema = itemsSchema.map(item => {
+    if (typeof item === 'string') {
+      return { name: item, source: null, sourceDescription: null, variableTrace: null };
+    }
+    return item;
+  });
 
   const analyzedProducts = productEntries.map(([idx, product]) => {
     const props = [];
     let productCollected = 0;
 
-    itemsSchema.forEach(schemaProp => {
+    normalizedSchema.forEach(schemaProp => {
+      const propName = schemaProp.name;
       // Use helper function that handles array mappings (e.g., index -> Position or List Position)
-      const foundValue = getProductFieldValue(product, schemaProp);
+      const foundValue = getProductFieldValue(product, propName);
 
       // Get saved status for this item property (stored in _items scope by property name)
-      const savedStatus = paramSettings[schemaProp]?.status || null;
+      const savedStatus = paramSettings[propName]?.status || null;
 
       if (foundValue !== undefined && foundValue !== null && foundValue !== '') {
-        props.push({ name: schemaProp, value: foundValue, status: 'present', paramStatus: savedStatus });
+        props.push({
+          name: propName,
+          value: foundValue,
+          status: 'present',
+          paramStatus: savedStatus,
+          source: schemaProp.source,
+          sourceDescription: schemaProp.sourceDescription,
+          variableTrace: schemaProp.variableTrace,
+          itemsVariable: schemaProp.itemsVariable
+        });
         productCollected++;
       } else {
-        props.push({ name: schemaProp, value: '', status: 'missing', paramStatus: savedStatus });
+        props.push({
+          name: propName,
+          value: '',
+          status: 'missing',
+          paramStatus: savedStatus,
+          source: schemaProp.source,
+          sourceDescription: schemaProp.sourceDescription,
+          variableTrace: schemaProp.variableTrace,
+          itemsVariable: schemaProp.itemsVariable
+        });
       }
     });
 
     collected += productCollected;
-    total += itemsSchema.length;
+    total += normalizedSchema.length;
 
-    return { idx, props, collected: productCollected, total: itemsSchema.length };
+    return { idx, props, collected: productCollected, total: normalizedSchema.length };
   });
 
   // If no products captured but schema expects items
-  if (productEntries.length === 0 && itemsSchema.length > 0) {
-    total = itemsSchema.length;
+  if (productEntries.length === 0 && normalizedSchema.length > 0) {
+    total = normalizedSchema.length;
   }
 
-  return { collected, total, products: analyzedProducts, schema: itemsSchema };
+  return { collected, total, products: analyzedProducts, schema: normalizedSchema };
 }
 
 /**
@@ -1727,6 +1777,46 @@ function renderParamsList(params, eventName = '', paramType = 'event') {
       }
     }
 
+    // Variable trace info
+    const hasTrace = p.variableTrace && p.variableTrace.length > 0;
+    const traceId = hasTrace ? generateTraceId(eventName, paramType, p.name) : '';
+
+    // Build source info for display
+    let sourceInfo = '';
+    let copyableSource = '';
+    if (hasTrace) {
+      const firstNode = p.variableTrace[0];
+      // Find the most useful info to display
+      if (firstNode.type === 'v' && firstNode.meta.dataLayerKey) {
+        copyableSource = `dataLayer: ${firstNode.meta.dataLayerKey}`;
+        sourceInfo = `<span class="param-source" data-copy="${firstNode.meta.dataLayerKey}" title="클릭하여 복사">📋 ${firstNode.meta.dataLayerKey}</span>`;
+      } else if (firstNode.type === 'jsm') {
+        copyableSource = `변수: {{${firstNode.name}}}`;
+        sourceInfo = `<span class="param-source" data-copy="{{${firstNode.name}}}" title="클릭하여 복사">📋 {{${firstNode.name}}}</span>`;
+      } else if (firstNode.type === 'builtin') {
+        copyableSource = `GTM 내장: ${firstNode.name}`;
+        sourceInfo = `<span class="param-source" data-copy="${firstNode.name}" title="클릭하여 복사">📋 ${firstNode.name}</span>`;
+      } else {
+        copyableSource = `{{${firstNode.name}}}`;
+        sourceInfo = `<span class="param-source" data-copy="{{${firstNode.name}}}" title="클릭하여 복사">📋 {{${firstNode.name}}}</span>`;
+      }
+    } else if (p.expected && p.expected.startsWith('{{')) {
+      // No trace but we have the expected variable reference
+      const varName = p.expected.replace(/^\{\{|\}\}$/g, '');
+      copyableSource = p.expected;
+      sourceInfo = `<span class="param-source" data-copy="${p.expected}" title="클릭하여 복사">📋 {{${varName}}}</span>`;
+    }
+
+    // Expand button for full trace
+    let traceExpandBtn = '';
+    if (hasTrace && p.variableTrace.length > 1) {
+      traceExpandBtn = `
+        <button class="trace-toggle-btn" data-trace-id="${traceId}" title="전체 의존성 체인 보기 (${p.variableTrace.length}개)">
+          <span class="trace-expand-icon">▶</span>
+        </button>
+      `;
+    }
+
     // Toggle buttons (only show for missing params)
     let toggleButtons = '';
     if (p.status === 'missing' && eventName) {
@@ -1764,13 +1854,19 @@ function renderParamsList(params, eventName = '', paramType = 'event') {
       }
     }
 
+    // Include trace panel if available
+    const tracePanel = hasTrace ? renderVariableTracePanel(p.variableTrace, traceId) : '';
+
     return `
       <div class="param-row ${rowClass}">
         <span class="param-status ${statusClass}">${statusIcon}</span>
         <span class="param-name">${p.name}</span>
         <span class="param-value">${valueDisplay}</span>
+        ${sourceInfo}
+        ${traceExpandBtn}
         ${toggleButtons}
       </div>
+      ${tracePanel}
     `;
   }).join('');
 }
@@ -1793,6 +1889,146 @@ function renderExtraParams(extra) {
   `;
 }
 
+// ============================================================
+// Variable Trace UI Functions
+// ============================================================
+
+/**
+ * Generate a unique trace ID for a parameter
+ */
+function generateTraceId(eventName, scope, paramName) {
+  return `trace-${eventName}-${scope}-${paramName}`.replace(/[^a-zA-Z0-9-]/g, '-');
+}
+
+/**
+ * Render variable trace panel (collapsible)
+ * @param {Array} trace - Array of dependency nodes
+ * @param {string} traceId - Unique ID for the panel
+ */
+function renderVariableTracePanel(trace, traceId) {
+  if (!trace || trace.length === 0) return '';
+
+  return `
+    <div class="variable-trace-panel" id="${traceId}" style="display: none;">
+      <div class="trace-header">
+        <span class="trace-title">📋 변수 의존성 체인</span>
+        <span class="trace-count">${trace.length}개 변수</span>
+      </div>
+      <div class="trace-chain">
+        ${trace.map((node, i) => renderTraceNode(node, i, trace.length)).join('')}
+      </div>
+    </div>
+  `;
+}
+
+/**
+ * Render a single trace node
+ * @param {Object} node - Trace node object
+ * @param {number} index - Node index
+ * @param {number} total - Total node count
+ */
+function renderTraceNode(node, index, total) {
+  const isLast = index === total - 1;
+
+  let detailsHtml = '';
+  let copyableValue = '';
+
+  // DataLayer variable
+  if (node.type === 'v' && node.meta.dataLayerKey) {
+    copyableValue = node.meta.dataLayerKey;
+    detailsHtml = `
+      <div class="trace-detail trace-copyable" data-copy="${node.meta.dataLayerKey}" title="클릭하여 복사: ${node.meta.dataLayerKey}">
+        📦 dataLayer.${node.meta.dataLayerKey}
+        <span class="copy-hint">📋</span>
+      </div>`;
+  }
+  // JavaScript with global variables
+  else if (node.type === 'jsm' && node.meta.jsGlobals) {
+    const globalsStr = node.meta.jsGlobals.join(', ');
+    detailsHtml = `
+      <div class="trace-detail trace-copyable" data-copy="${globalsStr}" title="클릭하여 복사">
+        🔧 JS 전역변수: ${globalsStr}
+        <span class="copy-hint">📋</span>
+      </div>`;
+  }
+  // RegEx or Lookup Table
+  else if ((node.type === 'remm' || node.type === 'smm') && node.meta.mappings) {
+    const preview = node.meta.mappings.slice(0, 3)
+      .map(m => `${m.pattern} → ${m.output}`).join(', ');
+    const moreCount = node.meta.mappings.length > 3 ? `... +${node.meta.mappings.length - 3}` : '';
+    detailsHtml = `
+      <div class="trace-detail">🔄 매핑: ${preview}${moreCount}</div>
+      ${node.meta.defaultValue ? `<div class="trace-detail">📌 기본값: ${node.meta.defaultValue}</div>` : ''}
+    `;
+  }
+  // Constant
+  else if (node.type === 'c' && node.meta.constantValue) {
+    detailsHtml = `
+      <div class="trace-detail trace-copyable" data-copy="${node.meta.constantValue}" title="클릭하여 복사">
+        💎 상수값: "${node.meta.constantValue}"
+        <span class="copy-hint">📋</span>
+      </div>`;
+  }
+  // Global JavaScript variable
+  else if (node.type === 'j' && node.meta.globalVarName) {
+    detailsHtml = `
+      <div class="trace-detail trace-copyable" data-copy="${node.meta.globalVarName}" title="클릭하여 복사">
+        🌐 window.${node.meta.globalVarName}
+        <span class="copy-hint">📋</span>
+      </div>`;
+  }
+  // Cookie
+  else if (node.type === 'k' && node.meta.cookieName) {
+    detailsHtml = `
+      <div class="trace-detail trace-copyable" data-copy="document.cookie.match(/${node.meta.cookieName}=([^;]+)/)" title="클릭하여 복사">
+        🍪 쿠키: ${node.meta.cookieName}
+        <span class="copy-hint">📋</span>
+      </div>`;
+  }
+  // Code snippet preview
+  else if (node.type === 'jsm' && node.meta.codeSnippet) {
+    const codePreview = node.meta.codeSnippet.length > 80
+      ? node.meta.codeSnippet.substring(0, 80) + '...'
+      : node.meta.codeSnippet;
+    detailsHtml = `<div class="trace-detail trace-code-preview">📝 ${escapeHtml(codePreview)}</div>`;
+  }
+
+  // Add copy hint for the variable name
+  const varNameCopy = `{{${node.name}}}`;
+
+  // Store node data in global Map and use ID for reference (to avoid large HTML attributes)
+  const nodeId = `trace-node-${traceNodeIdCounter++}`;
+  traceNodeDataMap.set(nodeId, {
+    name: node.name,
+    type: node.type,
+    typeLabel: node.typeLabel,
+    description: node.description,
+    meta: node.meta,
+    usedInTags: node.usedInTags || []
+  });
+
+  return `
+    <div class="trace-node trace-type-${node.type} clickable-node" data-node-id="${nodeId}" title="클릭하여 상세 보기">
+      <div class="trace-node-header">
+        <span class="trace-node-badge">${node.typeLabel}</span>
+        <span class="trace-node-name trace-copyable" data-copy="${varNameCopy}" title="클릭하여 복사: ${varNameCopy}">
+          ${escapeHtml(node.name)}
+          <span class="copy-hint">📋</span>
+        </span>
+        <span class="trace-node-expand" title="전체 코드 보기">🔍</span>
+      </div>
+      <div class="trace-node-description">${escapeHtml(node.description)}</div>
+      ${detailsHtml}
+      ${node.usedInTags && node.usedInTags.length > 0 ? `
+        <div class="trace-tags-info">
+          🏷️ 사용 태그: ${node.usedInTags.slice(0, 3).map(t => t.tagName).join(', ')}${node.usedInTags.length > 3 ? ` 외 ${node.usedInTags.length - 3}개` : ''}
+        </div>
+      ` : ''}
+      ${!isLast ? '<div class="trace-arrow">↓</div>' : ''}
+    </div>
+  `;
+}
+
 /**
  * Render items panel
  * @param {Array} itemsSchema - Expected item properties from schema
@@ -1801,13 +2037,19 @@ function renderExtraParams(extra) {
  * @param {string} eventName - Event name for toggle functionality
  */
 function renderItemsPanel(itemsSchema, products, itemsResults, eventName = '') {
-  if (itemsSchema.length === 0) {
+  if (!itemsSchema || itemsSchema.length === 0) {
     return '<div class="param-row"><span class="param-name" style="color: #6d6d6d;">No items defined in schema</span></div>';
   }
+
+  // Normalize schema for display
+  const normalizedSchema = itemsSchema.map(item =>
+    typeof item === 'string' ? { name: item } : item
+  );
 
   const productEntries = Object.entries(products);
 
   if (productEntries.length === 0) {
+    // Show schema info with trace for empty items
     return `
       <div class="items-empty-state">
         <div class="param-row missing">
@@ -1816,7 +2058,18 @@ function renderItemsPanel(itemsSchema, products, itemsResults, eventName = '') {
         </div>
         <div class="expected-items-schema">
           <div class="param-section-label">수집 예정 속성:</div>
-          ${itemsSchema.map(prop => `<span class="items-prop-tag">${prop}</span>`).join('')}
+          ${normalizedSchema.map(prop => {
+            const hasTrace = prop.variableTrace && prop.variableTrace.length > 0;
+            const traceId = hasTrace ? generateTraceId(eventName, 'item-empty', prop.name) : '';
+            const sourceInfo = prop.sourceDescription ? ` (← ${prop.sourceDescription})` : '';
+            return `
+              <span class="items-prop-tag ${hasTrace ? 'has-trace' : ''}"
+                    ${hasTrace ? `data-trace-id="${traceId}"` : ''}>
+                ${prop.name}${sourceInfo}
+              </span>
+              ${hasTrace ? renderVariableTracePanel(prop.variableTrace, traceId) : ''}
+            `;
+          }).join('')}
         </div>
       </div>
     `;
@@ -1865,6 +2118,23 @@ function renderItemsPanel(itemsSchema, products, itemsResults, eventName = '') {
             }
           }
 
+          // Variable trace button for items
+          const hasTrace = p.variableTrace && p.variableTrace.length > 0;
+          const traceId = hasTrace ? generateTraceId(eventName, `item-${product.idx}`, p.name) : '';
+          let traceButton = '';
+          if (hasTrace) {
+            traceButton = `
+              <button class="trace-toggle-btn" data-trace-id="${traceId}" title="변수 의존성 체인 보기 (${p.sourceDescription || p.source || ''})">
+                <span class="trace-icon">🔗</span>
+              </button>
+            `;
+          }
+
+          // Source info tooltip
+          const sourceTooltip = p.sourceDescription || p.source
+            ? ` title="소스: ${p.sourceDescription || p.source}"`
+            : '';
+
           // Toggle buttons for missing items (stored globally in _items scope)
           let toggleButtons = '';
           if (p.status === 'missing' && eventName) {
@@ -1900,13 +2170,33 @@ function renderItemsPanel(itemsSchema, products, itemsResults, eventName = '') {
             }
           }
 
+          // Include trace panel if available
+          const tracePanel = hasTrace ? renderVariableTracePanel(p.variableTrace, traceId) : '';
+
+          // Build source info for copy (similar to common/event params)
+          let sourceInfoHtml = '';
+          if (hasTrace && p.variableTrace.length > 0) {
+            const firstNode = p.variableTrace[0];
+            if (firstNode.type === 'v' && firstNode.meta.dataLayerKey) {
+              sourceInfoHtml = `<span class="param-source" data-copy="${firstNode.meta.dataLayerKey}" title="클릭하여 복사">📋 ${firstNode.meta.dataLayerKey}</span>`;
+            } else if (firstNode.type === 'jsm' || firstNode.type === 'builtin') {
+              sourceInfoHtml = `<span class="param-source" data-copy="{{${firstNode.name}}}" title="클릭하여 복사">📋 {{${firstNode.name}}}</span>`;
+            }
+          } else if (p.source && p.source !== 'direct') {
+            // Show source mapping info for items (e.g., item.code → item_id)
+            sourceInfoHtml = `<span class="param-source" data-copy="${p.source}" title="클릭하여 복사">📋 ${p.source}</span>`;
+          }
+
           return `
-            <div class="param-row ${rowClass}">
+            <div class="param-row ${rowClass}"${sourceTooltip}>
               <span class="param-status ${statusClass}">${statusIcon}</span>
               <span class="param-name">${p.name}</span>
+              ${sourceInfoHtml}
+              ${traceButton}
               <span class="param-value">${valueDisplay}</span>
               ${toggleButtons}
             </div>
+            ${tracePanel}
           `;
         }).join('')}
       </div>
@@ -2087,6 +2377,62 @@ function setupEventTabHandlers() {
       const activePanel = container.querySelector(`[data-schema-panel="${tabType}"]`);
       if (activePanel) {
         activePanel.classList.add('active');
+      }
+    });
+  });
+
+  // All copyable elements (param-source and trace-copyable)
+  const copyableElements = elements.detailContent.querySelectorAll('.param-source, .trace-copyable');
+  copyableElements.forEach(el => {
+    el.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const copyText = el.dataset.copy;
+      if (!copyText) return;
+
+      const success = await copyToClipboard(copyText);
+      if (success) {
+        // Show feedback
+        el.classList.add('copied');
+        const copyHint = el.querySelector('.copy-hint');
+        if (copyHint) {
+          const originalHint = copyHint.textContent;
+          copyHint.textContent = '✓';
+          setTimeout(() => {
+            copyHint.textContent = originalHint;
+            el.classList.remove('copied');
+          }, 1500);
+        } else {
+          const originalText = el.textContent;
+          el.textContent = '✓ 복사됨';
+          setTimeout(() => {
+            el.textContent = originalText;
+            el.classList.remove('copied');
+          }, 1500);
+        }
+      } else {
+        console.error('Copy failed');
+      }
+    });
+  });
+
+  // Variable trace toggle buttons
+  const traceToggleButtons = elements.detailContent.querySelectorAll('.trace-toggle-btn');
+  traceToggleButtons.forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const traceId = btn.dataset.traceId;
+      if (!traceId) return;
+
+      const tracePanel = document.getElementById(traceId);
+      if (tracePanel) {
+        const isVisible = tracePanel.style.display !== 'none';
+        tracePanel.style.display = isVisible ? 'none' : 'block';
+        btn.classList.toggle('active', !isVisible);
+        // Update arrow icon
+        const icon = btn.querySelector('.trace-expand-icon');
+        if (icon) {
+          icon.textContent = isVisible ? '▶' : '▼';
+        }
       }
     });
   });
@@ -3450,6 +3796,16 @@ function setupRecordingListeners() {
     elements.btnQaExport.addEventListener('click', exportQAReport);
   }
 
+  // QA Event dropdown change - sync with table accordion
+  if (elements.qaEventName) {
+    elements.qaEventName.addEventListener('change', (e) => {
+      const index = parseInt(e.target.value, 10);
+      if (!isNaN(index) && index >= 0) {
+        selectEventByIndex(index);
+      }
+    });
+  }
+
   // Recording List Modal close
   if (elements.recordingListClose) {
     elements.recordingListClose.addEventListener('click', closeRecordingListModal);
@@ -3924,7 +4280,7 @@ function showQAReportModal(blob, capturedEvents, duration) {
   if (elements.qaVerificationSteps) elements.qaVerificationSteps.value = '';
 
   // Reset severity to medium
-  const mediumRadio = document.querySelector('input[name="severity"][value="medium"]');
+  const mediumRadio = document.querySelector('input[name="qa-severity"][value="medium"]');
   if (mediumRadio) mediumRadio.checked = true;
 
   // Show modal
@@ -3953,7 +4309,7 @@ function populateEventSelect(capturedEvents) {
 }
 
 /**
- * Populate events table in QA modal
+ * Populate events table in QA modal with accordion-style detail expansion
  */
 function populateEventsTable(capturedEvents) {
   if (!elements.qaEventsTable) return;
@@ -3963,16 +4319,162 @@ function populateEventsTable(capturedEvents) {
 
   tbody.innerHTML = '';
 
+  // Update event count badge
+  if (elements.qaEventsCount) {
+    elements.qaEventsCount.textContent = `${capturedEvents.length}건`;
+  }
+
   capturedEvents.forEach((event, index) => {
+    // Main event row
     const tr = document.createElement('tr');
+    tr.dataset.eventIndex = index;
+    tr.classList.add('qa-event-row');
     tr.innerHTML = `
-      <td>${index + 1}</td>
+      <td><span class="expand-icon">▶</span> ${index + 1}</td>
       <td>${formatTimestamp(event.timestamp)}</td>
       <td>${escapeHtml(event.eventName || 'Unknown')}</td>
       <td title="${escapeHtml(event.url || '')}">${truncateUrl(event.url)}</td>
     `;
+
+    // Detail row (hidden by default)
+    const detailTr = document.createElement('tr');
+    detailTr.classList.add('qa-event-detail-row');
+    detailTr.innerHTML = `
+      <td colspan="4">
+        <div class="event-detail-content">
+          ${generateEventDetailHTML(event, index)}
+        </div>
+      </td>
+    `;
+
+    // Click handler: toggle accordion + sync dropdown
+    tr.addEventListener('click', () => {
+      toggleEventDetail(tr, detailTr, index);
+    });
+
     tbody.appendChild(tr);
+    tbody.appendChild(detailTr);
   });
+}
+
+/**
+ * Generate HTML for event detail accordion content
+ */
+function generateEventDetailHTML(event, index) {
+  const params = event.params || {};
+  const products = event.products || {};
+  const productCount = Object.keys(products).length;
+
+  let html = `
+    <div class="detail-section">
+      <div class="detail-label">URL</div>
+      <div class="detail-url">${escapeHtml(event.url || 'N/A')}</div>
+    </div>
+    <div class="detail-section">
+      <div class="detail-label">Parameters (${Object.keys(params).length})</div>
+      <div class="detail-params">
+  `;
+
+  if (Object.keys(params).length > 0) {
+    html += Object.entries(params).map(([key, val]) => {
+      const value = typeof val === 'object' ? (val.value || JSON.stringify(val)) : val;
+      return `<div class="param-item"><span class="param-key">${escapeHtml(key)}</span>: <span class="param-val">${escapeHtml(String(value))}</span></div>`;
+    }).join('');
+  } else {
+    html += '<span class="no-data">No parameters</span>';
+  }
+
+  html += '</div></div>';
+
+  // Items section
+  if (productCount > 0) {
+    html += `
+      <div class="detail-section">
+        <div class="detail-label">Items (${productCount})</div>
+        <div class="detail-items">
+    `;
+    html += Object.entries(products).map(([idx, product]) => {
+      return `<div class="item-card">
+        <div class="item-header">Item ${idx}</div>
+        ${Object.entries(product).map(([k, v]) =>
+          `<div class="item-prop"><span class="param-key">${escapeHtml(k)}</span>: <span class="param-val">${escapeHtml(String(v))}</span></div>`
+        ).join('')}
+      </div>`;
+    }).join('');
+    html += '</div></div>';
+  }
+
+  return html;
+}
+
+/**
+ * Toggle event detail accordion and sync dropdown
+ */
+function toggleEventDetail(eventRow, detailRow, index) {
+  const tbody = elements.qaEventsTable?.querySelector('tbody');
+  if (!tbody) return;
+
+  const isExpanded = eventRow.classList.contains('expanded');
+
+  // Close all other expanded rows
+  tbody.querySelectorAll('.qa-event-row.expanded').forEach(row => {
+    row.classList.remove('expanded');
+    row.querySelector('.expand-icon').textContent = '▶';
+  });
+  tbody.querySelectorAll('.qa-event-detail-row.expanded').forEach(row => {
+    row.classList.remove('expanded');
+  });
+
+  // Toggle current row
+  if (!isExpanded) {
+    eventRow.classList.add('expanded');
+    eventRow.querySelector('.expand-icon').textContent = '▼';
+    detailRow.classList.add('expanded');
+
+    // Sync dropdown selection
+    if (elements.qaEventName) {
+      elements.qaEventName.value = index;
+    }
+
+    // Scroll detail into view
+    detailRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+/**
+ * Select event by index - syncs dropdown and expands accordion
+ */
+function selectEventByIndex(index) {
+  // Update dropdown selection
+  if (elements.qaEventName) {
+    elements.qaEventName.value = index;
+  }
+
+  // Find and expand the corresponding row
+  const tbody = elements.qaEventsTable?.querySelector('tbody');
+  if (tbody) {
+    const eventRows = tbody.querySelectorAll('.qa-event-row');
+    const detailRows = tbody.querySelectorAll('.qa-event-detail-row');
+
+    // Close all expanded
+    eventRows.forEach(row => {
+      row.classList.remove('expanded');
+      const icon = row.querySelector('.expand-icon');
+      if (icon) icon.textContent = '▶';
+    });
+    detailRows.forEach(row => row.classList.remove('expanded'));
+
+    // Expand selected
+    if (eventRows[index] && detailRows[index]) {
+      eventRows[index].classList.add('expanded');
+      const icon = eventRows[index].querySelector('.expand-icon');
+      if (icon) icon.textContent = '▼';
+      detailRows[index].classList.add('expanded');
+
+      // Scroll into view
+      eventRows[index].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
 }
 
 /**
@@ -4078,7 +4580,7 @@ function collectQAFormData() {
   const currentBehavior = elements.qaCurrentBehavior?.value?.trim();
   const expectedBehavior = elements.qaExpectedBehavior?.value?.trim();
   const verificationSteps = elements.qaVerificationSteps?.value?.trim();
-  const severity = document.querySelector('input[name="severity"]:checked')?.value || 'medium';
+  const severity = document.querySelector('input[name="qa-severity"]:checked')?.value || 'medium';
 
   // Validate required fields
   if (eventIndexStr === '' || eventIndexStr === undefined) {
@@ -4574,7 +5076,7 @@ async function editRecording(recordingId) {
     }
 
     // Set severity
-    const severityRadio = document.querySelector(`input[name="severity"][value="${issue.severity || 'medium'}"]`);
+    const severityRadio = document.querySelector(`input[name="qa-severity"][value="${issue.severity || 'medium'}"]`);
     if (severityRadio) severityRadio.checked = true;
 
     // Close list modal and show QA modal
@@ -4692,6 +5194,74 @@ function showToast(message, type = 'info') {
 }
 
 /**
+ * Copy text to clipboard with fallback for DevTools panel
+ * DevTools panels block all clipboard APIs due to permissions policy
+ * Shows a modal with selectable text for manual Ctrl+C
+ */
+async function copyToClipboard(text) {
+  // DevTools panels block navigator.clipboard and execCommand('copy')
+  // Skip directly to manual copy modal to avoid console errors
+  showCopyModal(text);
+  return true;
+}
+
+/**
+ * Show modal with selectable text for manual copying (Ctrl+C)
+ */
+function showCopyModal(text) {
+  // Remove existing modal if any
+  const existing = document.getElementById('copy-helper-modal');
+  if (existing) existing.remove();
+
+  const modal = document.createElement('div');
+  modal.id = 'copy-helper-modal';
+  modal.className = 'modal visible';
+  modal.innerHTML = `
+    <div class="modal-content" style="max-width: 600px;">
+      <div class="modal-header">
+        <span>📋 복사하기 (Ctrl+C)</span>
+        <button class="btn-close" id="copy-modal-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-bottom: 10px; color: #9cdcfe; font-size: 12px;">
+          아래 텍스트가 선택되어 있습니다. <strong>Ctrl+C</strong> (Mac: Cmd+C)를 눌러 복사하세요.
+        </p>
+        <textarea id="copy-modal-text" readonly style="
+          width: 100%;
+          height: 200px;
+          padding: 10px;
+          background: #1e1e1e;
+          color: #d4d4d4;
+          border: 1px solid #3c3c3c;
+          border-radius: 4px;
+          font-family: 'Consolas', 'Monaco', monospace;
+          font-size: 11px;
+          resize: vertical;
+        ">${escapeHtml(text)}</textarea>
+      </div>
+      <div class="modal-footer">
+        <button id="copy-modal-done" class="btn btn-primary">완료</button>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(modal);
+
+  // Auto-select text
+  const textarea = document.getElementById('copy-modal-text');
+  textarea.focus();
+  textarea.select();
+
+  // Close handlers
+  const closeModal = () => modal.remove();
+  document.getElementById('copy-modal-close').addEventListener('click', closeModal);
+  document.getElementById('copy-modal-done').addEventListener('click', closeModal);
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) closeModal();
+  });
+}
+
+/**
  * Escape HTML special characters
  */
 function escapeHtml(str) {
@@ -4716,6 +5286,289 @@ function truncateUrl(url) {
   } catch {
     return url.length > 40 ? url.substring(0, 40) + '...' : url;
   }
+}
+
+// ===== Variable Code Popup Functions =====
+
+let currentVariableData = null;
+
+/**
+ * Show variable code popup modal
+ */
+function showVariableCodePopup(nodeData) {
+  currentVariableData = nodeData;
+  const modal = document.getElementById('variable-code-modal');
+  const title = document.getElementById('variable-code-title');
+  const body = document.getElementById('variable-code-body');
+
+  // Ensure meta exists
+  const meta = nodeData.meta || {};
+
+  title.textContent = `{{${nodeData.name}}} - ${nodeData.typeLabel}`;
+
+  // Build popup content
+  let content = '';
+
+  // 1. Basic Info
+  content += `
+    <div class="var-popup-section">
+      <div class="var-popup-section-title">📋 기본 정보</div>
+      <div class="var-popup-info-row">
+        <span class="var-popup-label">변수명:</span>
+        <span class="var-popup-value var-popup-copyable" data-copy="{{${nodeData.name}}}">{{${nodeData.name}}} 📋</span>
+      </div>
+      <div class="var-popup-info-row">
+        <span class="var-popup-label">타입:</span>
+        <span class="var-popup-value">${nodeData.typeLabel} (${nodeData.type})</span>
+      </div>
+      <div class="var-popup-info-row">
+        <span class="var-popup-label">설명:</span>
+        <span class="var-popup-value">${escapeHtml(nodeData.description)}</span>
+      </div>
+    </div>
+  `;
+
+  // 2. Full Code (for JavaScript variables)
+  if (meta.fullCode) {
+    content += `
+      <div class="var-popup-section">
+        <div class="var-popup-section-title">💻 전체 코드</div>
+        <pre class="var-popup-code">${escapeHtml(meta.fullCode)}</pre>
+      </div>
+    `;
+  }
+
+  // 3. DataLayer info
+  if (meta.dataLayerKey) {
+    content += `
+      <div class="var-popup-section">
+        <div class="var-popup-section-title">📦 DataLayer 경로</div>
+        <div class="var-popup-info-row">
+          <span class="var-popup-label">경로:</span>
+          <span class="var-popup-value var-popup-copyable" data-copy="dataLayer.push({${meta.dataLayerKey}: 'value'})">
+            dataLayer.${meta.dataLayerKey} 📋
+          </span>
+        </div>
+        <div class="var-popup-code-hint">
+          콘솔에서 확인: <code class="var-popup-copyable" data-copy="dataLayer.find(d => d.${meta.dataLayerKey})?.${meta.dataLayerKey}">dataLayer.find(d => d.${meta.dataLayerKey})?.${meta.dataLayerKey} 📋</code>
+        </div>
+      </div>
+    `;
+  }
+
+  // 4. Mappings (for RegEx/Lookup tables)
+  if (meta.mappings && meta.mappings.length > 0) {
+    content += `
+      <div class="var-popup-section">
+        <div class="var-popup-section-title">🔄 매핑 테이블</div>
+        <table class="var-popup-mapping-table">
+          <thead>
+            <tr><th>패턴</th><th>결과값</th></tr>
+          </thead>
+          <tbody>
+            ${meta.mappings.map(m => `
+              <tr>
+                <td><code>${escapeHtml(m.pattern)}</code></td>
+                <td><code>${escapeHtml(m.output)}</code></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+        ${meta.defaultValue ? `<div class="var-popup-default">기본값: <code>${escapeHtml(meta.defaultValue)}</code></div>` : ''}
+      </div>
+    `;
+  }
+
+  // 5. Global variables
+  if (meta.jsGlobals && meta.jsGlobals.length > 0) {
+    content += `
+      <div class="var-popup-section">
+        <div class="var-popup-section-title">🌐 참조하는 전역변수</div>
+        <div class="var-popup-globals">
+          ${meta.jsGlobals.map(g => `
+            <span class="var-popup-global-tag var-popup-copyable" data-copy="console.log(window.${g})">
+              ${g} 📋
+            </span>
+          `).join('')}
+        </div>
+        <div class="var-popup-code-hint">
+          콘솔에서 확인: <code class="var-popup-copyable" data-copy="${meta.jsGlobals.map(g => `console.log('${g}:', window.${g});`).join(' ')}">
+            ${meta.jsGlobals.map(g => `window.${g}`).join(', ')} 📋
+          </code>
+        </div>
+      </div>
+    `;
+  }
+
+  // 6. Cookie info
+  if (meta.cookieName) {
+    content += `
+      <div class="var-popup-section">
+        <div class="var-popup-section-title">🍪 쿠키 정보</div>
+        <div class="var-popup-info-row">
+          <span class="var-popup-label">쿠키명:</span>
+          <span class="var-popup-value">${meta.cookieName}</span>
+        </div>
+        <div class="var-popup-code-hint">
+          콘솔에서 확인: <code class="var-popup-copyable" data-copy="document.cookie.match(/${meta.cookieName}=([^;]+)/)?.[1]">
+            document.cookie.match(/${meta.cookieName}=([^;]+)/)?.[1] 📋
+          </code>
+        </div>
+      </div>
+    `;
+  }
+
+  // 7. Used in Tags
+  if (nodeData.usedInTags && nodeData.usedInTags.length > 0) {
+    content += `
+      <div class="var-popup-section">
+        <div class="var-popup-section-title">🏷️ 사용되는 태그 (${nodeData.usedInTags.length}개)</div>
+        <div class="var-popup-tags-list">
+          ${nodeData.usedInTags.map(tag => `
+            <div class="var-popup-tag-item ${tag.indirect ? 'indirect' : ''}">
+              <span class="var-popup-tag-name">${escapeHtml(tag.tagName)}</span>
+              ${tag.eventName ? `<span class="var-popup-tag-event">${escapeHtml(tag.eventName)}</span>` : ''}
+              ${tag.indirect ? '<span class="var-popup-tag-indirect">(간접 참조)</span>' : ''}
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  body.innerHTML = content;
+
+  // Add click listeners for copyable elements
+  body.querySelectorAll('.var-popup-copyable').forEach(el => {
+    el.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const text = el.dataset.copy;
+      const success = await copyToClipboard(text);
+      if (success) {
+        el.classList.add('copied');
+        setTimeout(() => el.classList.remove('copied'), 1500);
+        showToast('복사되었습니다', 'success');
+      } else {
+        showToast('복사 실패', 'error');
+      }
+    });
+  });
+
+  modal.classList.add('visible');
+}
+
+/**
+ * Generate development guide text for copying
+ */
+function generateDevGuide(nodeData) {
+  const meta = nodeData.meta || {};
+  let guide = `===== GTM 변수 확인 가이드 =====\n\n`;
+  guide += `변수명: {{${nodeData.name}}}\n`;
+  guide += `타입: ${nodeData.typeLabel}\n`;
+  guide += `설명: ${nodeData.description}\n\n`;
+
+  if (meta.dataLayerKey) {
+    guide += `[DataLayer 확인]\n`;
+    guide += `1. 콘솔에서 다음 명령어 실행:\n`;
+    guide += `   dataLayer.find(d => d.${meta.dataLayerKey})?.${meta.dataLayerKey}\n\n`;
+    guide += `2. dataLayer에 올바른 값 전달 필요:\n`;
+    guide += `   dataLayer.push({${meta.dataLayerKey}: '올바른값'});\n\n`;
+  }
+
+  if (meta.jsGlobals && meta.jsGlobals.length > 0) {
+    guide += `[전역변수 확인]\n`;
+    meta.jsGlobals.forEach(g => {
+      guide += `   console.log('${g}:', window.${g});\n`;
+    });
+    guide += `\n`;
+  }
+
+  if (meta.fullCode) {
+    guide += `[전체 코드]\n`;
+    guide += `${meta.fullCode}\n\n`;
+  }
+
+  if (meta.mappings && meta.mappings.length > 0) {
+    guide += `[매핑 테이블]\n`;
+    meta.mappings.forEach(m => {
+      guide += `   "${m.pattern}" → "${m.output}"\n`;
+    });
+    if (meta.defaultValue) {
+      guide += `   기본값: "${meta.defaultValue}"\n`;
+    }
+    guide += `\n`;
+  }
+
+  if (nodeData.usedInTags && nodeData.usedInTags.length > 0) {
+    guide += `[사용되는 태그]\n`;
+    nodeData.usedInTags.forEach(tag => {
+      guide += `   - ${tag.tagName}${tag.eventName ? ` (${tag.eventName})` : ''}\n`;
+    });
+  }
+
+  return guide;
+}
+
+/**
+ * Initialize variable code popup event listeners
+ */
+function initVariableCodePopup() {
+  const modal = document.getElementById('variable-code-modal');
+  const closeBtn = document.getElementById('variable-code-close');
+  const copyCodeBtn = document.getElementById('btn-copy-variable-code');
+  const copyGuideBtn = document.getElementById('btn-copy-dev-guide');
+
+  // Close button
+  closeBtn.addEventListener('click', () => {
+    modal.classList.remove('visible');
+    currentVariableData = null;
+  });
+
+  // Close on backdrop click
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) {
+      modal.classList.remove('visible');
+      currentVariableData = null;
+    }
+  });
+
+  // Copy full code button
+  copyCodeBtn.addEventListener('click', async () => {
+    if (!currentVariableData) return;
+    const meta = currentVariableData.meta || {};
+    const code = meta.fullCode || JSON.stringify(meta.rawVariable || {}, null, 2);
+    const success = await copyToClipboard(code);
+    if (success) {
+      showToast('전체 코드가 복사되었습니다', 'success');
+    } else {
+      showToast('복사 실패', 'error');
+    }
+  });
+
+  // Copy dev guide button
+  copyGuideBtn.addEventListener('click', async () => {
+    if (!currentVariableData) return;
+    const guide = generateDevGuide(currentVariableData);
+    const success = await copyToClipboard(guide);
+    if (success) {
+      showToast('개발 가이드가 복사되었습니다', 'success');
+    } else {
+      showToast('복사 실패', 'error');
+    }
+  });
+
+  // Listen for clicks on trace nodes (delegated)
+  document.addEventListener('click', (e) => {
+    // Check if clicked on a trace node (but not on copyable elements)
+    const traceNode = e.target.closest('.clickable-node');
+    if (traceNode && !e.target.closest('.trace-copyable')) {
+      const nodeId = traceNode.dataset.nodeId;
+      if (nodeId && traceNodeDataMap.has(nodeId)) {
+        const nodeData = traceNodeDataMap.get(nodeId);
+        showVariableCodePopup(nodeData);
+      }
+    }
+  });
 }
 
 // Initialize when DOM is ready

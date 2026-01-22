@@ -51,23 +51,26 @@ export async function exportQAReportAsZip(report) {
   const htmlReport = generateHTMLReport(report);
   zip.file('report.html', htmlReport);
 
-  // 4. Generate and add mini Excel
+  // 4. Generate base filename (used for both ZIP and Excel)
+  const baseFilename = `GA4_QA_${generateFilename(report)}`;
+
+  // 5. Generate and add mini Excel (filename matches ZIP)
   try {
     const excelBuffer = await generateMiniExcel(report.capturedEvents, report.issue?.eventIndex);
-    zip.file('captured_events.xlsx', excelBuffer);
+    zip.file(`${baseFilename}.xlsx`, excelBuffer);
   } catch (error) {
     console.error('[QA Export] Failed to generate Excel:', error);
   }
 
-  // 5. Generate ZIP blob
+  // 6. Generate ZIP blob
   const blob = await zip.generateAsync({
     type: 'blob',
     compression: 'DEFLATE',
     compressionOptions: { level: 6 }
   });
 
-  // 6. Download ZIP
-  const filename = `GA4_QA_${generateFilename(report)}.zip`;
+  // 7. Download ZIP
+  const filename = `${baseFilename}.zip`;
   downloadBlob(blob, filename);
 
   return { filename, size: blob.size };
@@ -323,7 +326,7 @@ function generateHTMLReport(report) {
   <div class="card">
     <div class="card-body">
       <p style="color: #666; margin-bottom: 12px; font-size: 13px;">
-        상세 분석은 <code>captured_events.xlsx</code> 파일을 참조하세요
+        상세 분석은 <code>GA4_QA_${generateFilename(report)}.xlsx</code> 파일을 참조하세요
       </p>
       <table>
         <thead>
@@ -508,8 +511,12 @@ export async function exportMultipleRecordingsAsZip(recordings) {
     zip.file(`metadata/recording_${i + 1}_metadata.json`, JSON.stringify(metadata, null, 2));
   }
 
-  // Generate combined HTML report with navigation
-  const combinedHtml = generateCombinedHTMLReport(recordingData);
+  // Generate base filename (used for both ZIP and Excel)
+  const dateStr = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+  const baseFilename = `GA4_QA_Report_${dateStr}_${recordings.length}issues`;
+
+  // Generate combined HTML report with navigation (pass Excel filename for reference)
+  const combinedHtml = generateCombinedHTMLReport(recordingData, `${baseFilename}.xlsx`);
   zip.file('index.html', combinedHtml);
 
   // Generate combined Excel with all events
@@ -528,7 +535,7 @@ export async function exportMultipleRecordingsAsZip(recordings) {
       });
     });
     const excelBuffer = await generateCombinedExcel(allEvents, recordingData);
-    zip.file('all_events.xlsx', excelBuffer);
+    zip.file(`${baseFilename}.xlsx`, excelBuffer);
   } catch (error) {
     console.error('[QA Export] Failed to generate combined Excel:', error);
   }
@@ -541,8 +548,7 @@ export async function exportMultipleRecordingsAsZip(recordings) {
   });
 
   // Download
-  const dateStr = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
-  const filename = `GA4_QA_Report_${dateStr}_${recordings.length}issues.zip`;
+  const filename = `${baseFilename}.zip`;
   downloadBlob(blob, filename);
 
   return { filename, size: blob.size, count: recordings.length };
@@ -550,8 +556,10 @@ export async function exportMultipleRecordingsAsZip(recordings) {
 
 /**
  * Generate combined HTML report with navigation
+ * @param {Array} recordings - Recording data array
+ * @param {string} excelFilename - Excel filename to reference in HTML
  */
-function generateCombinedHTMLReport(recordings) {
+function generateCombinedHTMLReport(recordings, excelFilename = 'all_events.xlsx') {
   const issueList = recordings.map((rec, idx) => {
     const issue = rec.issue || {};
     return `
@@ -947,7 +955,7 @@ function generateCombinedHTMLReport(recordings) {
       ${issueList}
     </div>
     <div class="footer">
-      상세 이벤트 분석: all_events.xlsx
+      상세 이벤트 분석: ${excelFilename}
     </div>
   </div>
 
