@@ -33,10 +33,25 @@ Chrome DevTools Extension (Manifest V3) that captures Google Analytics 4 (GA4) n
 - **DataLayer Paths**: Easy-to-copy dataLayer push examples
 - **Mapping Tables**: Full view of RegEx/Lookup table patterns
 
+### Item Funnel (Ecommerce Tracking)
+- **Event Flow Matrix**: Visual matrix showing item journey across ecommerce events
+- **Item Details**: Per-item history showing all events and parameter values
+- **Consistency Check**: Compare parameters between events for the same item
+- **Funnel Settings**: Customize which events to track in the funnel
+- **Item Search**: Search and filter items by ID or name
+
 ### Export Options
 - **CSV Export**: Export all captured requests to CSV
 - **Excel Export**: Export with formatted columns and styling
 - **QA Export**: Export schema comparison results (Expected vs Actual)
+
+### Screen Recording
+- **Tab/Screen Recording**: Record your screen while capturing GA4 events
+- **Recording List**: View all saved recordings with thumbnails and duration
+- **Video Playback**: Built-in video player for reviewing recordings
+- **Download**: Export recordings as WebM video files
+- **Recording Events**: View GA4 events captured during each recording session
+- **Auto-stop**: Recordings automatically stop after 5 minutes
 
 ## Screenshots
 
@@ -48,6 +63,12 @@ Upload GTM JSON to see expected vs actual parameter comparison with status indic
 
 ### Variable Tracing
 Click the 🔗 icon to expand the full variable dependency chain.
+
+### Item Funnel
+Track ecommerce items across events (view_item → add_to_cart → purchase) with consistency checking.
+
+### Screen Recording
+Record your testing session and review captured events alongside the video.
 
 ## Installation
 
@@ -85,6 +106,26 @@ Click the 🔗 icon to expand the full variable dependency chain.
    - Copy dataLayer verification commands
    - See which tags use this variable
 
+### Item Funnel (Ecommerce)
+1. Switch to the **Item Funnel** tab
+2. Browse a website with ecommerce tracking (view_item, add_to_cart, purchase, etc.)
+3. Use the sub-tabs to analyze:
+   - **이벤트 흐름**: See the matrix of items × events
+   - **아이템별 상세**: Click an item to see its full event history
+   - **일관성 체크**: Select an item to compare parameter values across events
+4. Click the settings icon to customize funnel steps
+
+### Screen Recording
+1. Click the **🔴 녹화 시작** button in the toolbar
+2. Select the tab, window, or screen you want to record
+3. Perform your testing on the website
+4. Click **⬛ Stop** to end recording
+5. Access recordings via the **📹** button to:
+   - View recording list with thumbnails
+   - Play back recordings in the built-in player
+   - Download as WebM video files
+   - See GA4 events captured during each recording
+
 ## Architecture
 
 ```
@@ -97,7 +138,12 @@ Utilities
 ├── ga4-parser.js      # GA4 parameter parser
 ├── gtm-parser.js      # GTM container parser & variable tracing
 ├── csv-export.js      # CSV export utility
+├── excel-export.js    # Excel export with formatting
 └── qa-export.js       # QA comparison export
+
+Recording Module (recording/)
+├── recording.html     # Recording helper page
+└── recording.js       # desktopCapture API handler
 ```
 
 ### Data Flow
@@ -167,11 +213,20 @@ src/
 │   ├── panel.html          # UI layout
 │   ├── panel.css           # Styles (dark theme)
 │   └── panel.js            # Panel logic & UI components
+├── recording/
+│   ├── recording.html      # Recording helper page
+│   └── recording.js        # Screen capture handler
 ├── utils/
 │   ├── ga4-parser.js       # GA4 parameter parser
 │   ├── gtm-parser.js       # GTM container parser
 │   ├── csv-export.js       # CSV export utility
-│   └── qa-export.js        # QA export utility
+│   ├── excel-export.js     # Excel export with styling
+│   ├── qa-export.js        # QA comparison export
+│   ├── qa-storage.js       # QA data persistence
+│   └── screenshot-storage.js # Recording storage
+├── libs/
+│   ├── exceljs.min.js      # Excel generation library
+│   └── jszip.min.js        # ZIP compression library
 └── icons/
     └── icon*.png           # Extension icons
 ```
