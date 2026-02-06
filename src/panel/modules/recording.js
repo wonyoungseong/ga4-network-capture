@@ -429,7 +429,7 @@ export function captureEventDuringRecording(request) {
       eventName: event.name,
       params: event.params,
       url: request.url,
-      products: request.parsed.products,
+      products: event.products || {},
       common: request.parsed.common
     });
   });

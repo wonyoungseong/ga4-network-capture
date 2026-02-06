@@ -255,7 +255,6 @@ export function trackItemsFromRequest(request) {
   if (!request.parsed) return;
 
   const parsed = request.parsed;
-  const products = parsed.products || {};
   const funnelEvents = getFunnelEventNames();
 
   parsed.events.forEach(event => {
@@ -264,6 +263,7 @@ export function trackItemsFromRequest(request) {
     }
 
     if (!funnelEvents.includes(event.name)) return;
+    const products = event.products || {};
     if (Object.keys(products).length === 0) return;
 
     const columnKey = getColumnKey(event.name, event.params);

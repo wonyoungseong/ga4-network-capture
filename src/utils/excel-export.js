@@ -385,8 +385,8 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
       row.push(value);
     });
 
-    // Item columns
-    const products = parsed.products || {};
+    // Item columns - use per-event products for batched requests
+    const products = event.products || parsed.products || {};
     for (let i = 0; i < maxItemCount; i++) {
       // GA4 products are 1-indexed (pr1, pr2, ...), convert to 0-indexed
       const product = products[i + 1] || {};
@@ -1117,8 +1117,8 @@ function createSheetDataWithVisitId(eventName, events, schemaParams, schemaItems
       row.push(value);
     });
 
-    // Item columns
-    const products = parsed.products || {};
+    // Item columns - use per-event products for batched requests
+    const products = event.products || parsed.products || {};
     for (let i = 0; i < maxItemCount; i++) {
       const product = products[i + 1] || {};
       itemProperties.forEach(prop => row.push(getProductFieldValueForExcel(product, prop.key)));

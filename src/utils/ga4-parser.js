@@ -363,19 +363,21 @@ function handleQueryParam(name, value) {
     };
   }
   // Compressed product format: pr1=id123~nmName~brBrand (also handles batched: pr1[0])
-  else if (/^pr(\d+)(?:\[\d+\])?$/i.test(name) && value.includes('~')) {
+  else if (/^pr(\d+)(?:\[(\d+)\])?$/i.test(name) && value.includes('~')) {
     const productIndex = parseInt(RegExp.$1, 10);
+    const eventIndex = RegExp.$2 !== '' ? parseInt(RegExp.$2, 10) : undefined;
     result = {
       key: name,
       field: `Product ${productIndex} (compressed)`,
       value,
       group: 'ecommerce',
       productIndex,
+      eventIndex,
       compressedProduct: parseCompressedProduct(value)
     };
   }
   // Products: pr1id, pr1nm, pr1br, etc. (also handles batched: pr1id[0])
-  else if (/^pr(\d+)([a-z]{2}\d*)(?:\[\d+\])?$/i.test(name)) {
+  else if (/^pr(\d+)([a-z]{2}\d*)(?:\[(\d+)\])?$/i.test(name)) {
     const lookup = {
       id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
       va: 'Variant', pr: 'Price', qt: 'Quantity', cc: 'Coupon Code', ps: 'Position',
@@ -383,24 +385,28 @@ function handleQueryParam(name, value) {
     };
     const fieldKey = RegExp.$2.toLowerCase();
     const type = lookup[fieldKey] || fieldKey;
+    const eventIndex = RegExp.$3 !== '' ? parseInt(RegExp.$3, 10) : undefined;
     result = {
       key: name,
       field: `Product ${RegExp.$1} ${type}`,
       value,
       group: 'ecommerce',
-      productIndex: parseInt(RegExp.$1, 10)
+      productIndex: parseInt(RegExp.$1, 10),
+      eventIndex
     };
   }
   // Product custom dimensions/metrics: pr1cd1, pr1cm1 (also handles batched)
-  else if (/^pr(\d+)(cd|cm)(\d+)(?:\[\d+\])?$/i.test(name)) {
+  else if (/^pr(\d+)(cd|cm)(\d+)(?:\[(\d+)\])?$/i.test(name)) {
     const lookup = { cd: 'Dimension', cm: 'Metric' };
     const type = lookup[RegExp.$2] || '';
+    const eventIndex = RegExp.$4 !== '' ? parseInt(RegExp.$4, 10) : undefined;
     result = {
       key: name,
       field: `Product ${RegExp.$1} ${type} ${RegExp.$3}`,
       value,
       group: 'ecommerce',
-      productIndex: parseInt(RegExp.$1, 10)
+      productIndex: parseInt(RegExp.$1, 10),
+      eventIndex
     };
   }
   // Impression lists: il1nm (also handles batched)
@@ -537,21 +543,29 @@ export function parseGA4Request(url, postData = null) {
         type: param.propType
       };
     }
-    // Products
+    // Products - store per-event for batched requests
     else if (param.productIndex !== undefined) {
-      if (!parsed.products[param.productIndex]) {
-        parsed.products[param.productIndex] = {};
+      // Determine target: per-event products if batched, request-level if not
+      let targetProducts = parsed.products;
+      if (param.eventIndex !== undefined && eventMap.has(param.eventIndex)) {
+        const evt = eventMap.get(param.eventIndex);
+        if (!evt.products) evt.products = {};
+        targetProducts = evt.products;
+      }
+
+      if (!targetProducts[param.productIndex]) {
+        targetProducts[param.productIndex] = {};
       }
 
       // Handle compressed product format - store with simple field keys
       if (param.compressedProduct) {
         for (const [fieldName, fieldValue] of Object.entries(param.compressedProduct)) {
-          parsed.products[param.productIndex][fieldName] = fieldValue;
+          targetProducts[param.productIndex][fieldName] = fieldValue;
         }
       } else {
         // Extract simple field name from "Product N FieldName" format
         const simpleField = param.field.replace(/^Product \d+ /, '');
-        parsed.products[param.productIndex][simpleField] = value;
+        targetProducts[param.productIndex][simpleField] = value;
       }
     }
     // Common parameters (handle batched keys like cu[0] -> cu)
@@ -563,10 +577,24 @@ export function parseGA4Request(url, postData = null) {
     }
   }
   
-  // Convert event map to array
+  // Convert event map to array, ensuring each event has products
   parsed.events = Array.from(eventMap.entries())
     .sort((a, b) => a[0] - b[0])
-    .map(([, event]) => event);
+    .map(([, event]) => {
+      if (!event.products) {
+        // Non-batched: use request-level products
+        event.products = parsed.products;
+      } else {
+        // Batched: merge event products into parsed.products (aggregate)
+        Object.entries(event.products).forEach(([idx, product]) => {
+          if (!parsed.products[idx]) {
+            parsed.products[idx] = {};
+          }
+          Object.assign(parsed.products[idx], product);
+        });
+      }
+      return event;
+    });
   
   // Determine request type (Omnibug style)
   const types = parsed.events

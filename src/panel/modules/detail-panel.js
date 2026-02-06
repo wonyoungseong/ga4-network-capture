@@ -212,7 +212,7 @@ function showDetailPanel(request) {
       if (currentSchema) {
         const schemaMatch = getSchemaMatchInfo(eventName);
         if (schemaMatch.matched) {
-          html += renderSchemaTabsHTML(event, schemaMatch.schema, parsed.products, parsed.common);
+          html += renderSchemaTabsHTML(event, schemaMatch.schema, event.products || {}, parsed.common);
         } else {
           html += renderRawParamsHTML(event);
         }
