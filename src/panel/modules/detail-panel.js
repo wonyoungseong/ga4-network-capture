@@ -64,7 +64,11 @@ const ITEMS_TO_PR_MAP = {
   'discount': 'Discount',
   'affiliation': 'Affiliation',
   'item_list_name': 'List Name',
-  'item_list_id': 'List ID'
+  'item_list_id': 'List ID',
+  'promotion_id': 'promotion_id',
+  'promotion_name': 'promotion_name',
+  'creative_name': 'creative_name',
+  'creative_slot': 'creative_slot'
 };
 
 // ===== Initialization =====

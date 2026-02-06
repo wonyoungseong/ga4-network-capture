@@ -572,19 +572,36 @@ function parseJSItemPropertyMappings(jsCode) {
     }
   };
 
-  // Pattern 1: itemObj.property = item.field (single line)
-  // Match: itemObj.item_id = item.code;
-  // Use non-greedy matching and stop at newline or semicolon
-  const dotAssignPattern = /(?:itemObj|obj)\.(\w+)\s*=\s*([^\n;]+)/g;
+  // Detect item object names dynamically from push patterns
+  // e.g., items.push(uniqueObj) → uniqueObj, items.push(promoObj) → promoObj
+  const itemObjNames = new Set(['itemObj', 'obj']);
+  const pushPattern = /\.push\((\w+)\)/g;
   let match;
+  while ((match = pushPattern.exec(jsCode)) !== null) {
+    itemObjNames.add(match[1]);
+  }
+  // Also detect from = {} initialization followed by .prop assignments
+  const initPattern = /var\s+(\w+)\s*=\s*\{\s*\}/g;
+  while ((match = initPattern.exec(jsCode)) !== null) {
+    const varName = match[1];
+    // Only add if this variable has property assignments (not just any empty object)
+    if (new RegExp(`${varName}\\.\\w+\\s*=`).test(jsCode)) {
+      itemObjNames.add(varName);
+    }
+  }
+  const namesPattern = Array.from(itemObjNames).map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+
+  // Pattern 1: obj.property = item.field (single line)
+  // Dynamically matches detected item object names (itemObj, obj, promoObj, uniqueObj, etc.)
+  const dotAssignPattern = new RegExp(`(?:${namesPattern})\\.(\\w+)\\s*=\\s*([^\\n;]+)`, 'g');
   while ((match = dotAssignPattern.exec(jsCode)) !== null) {
     const property = match[1];
     const source = match[2].trim();
     addMapping(property, source);
   }
 
-  // Pattern 2: itemObj["property"] = value
-  const bracketAssignPattern = /(?:itemObj|obj)\[["'](\w+)["']\]\s*=\s*([^\n;]+)/g;
+  // Pattern 2: obj["property"] = value
+  const bracketAssignPattern = new RegExp(`(?:${namesPattern})\\[["'](\\w+)["']\\]\\s*=\\s*([^\\n;]+)`, 'g');
   while ((match = bracketAssignPattern.exec(jsCode)) !== null) {
     const property = match[1];
     const source = match[2].trim();
@@ -611,7 +628,8 @@ function parseJSItemPropertyMappings(jsCode) {
     'item_category2', 'item_category3', 'item_category4', 'item_category5',
     'item_variant', 'item_list_name', 'item_list_id',
     'price', 'quantity', 'discount', 'index', 'coupon', 'affiliation',
-    'currency', 'location_id'
+    'currency', 'location_id',
+    'promotion_id', 'promotion_name', 'creative_name', 'creative_slot'
   ];
 
   ga4ItemProps.forEach(prop => {
