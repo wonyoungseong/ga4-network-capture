@@ -509,7 +509,7 @@ export function parseGA4Request(url, postData = null) {
         eventMap.set(param.eventIndex, { name: '', params: {} });
       }
       const event = eventMap.get(param.eventIndex);
-      
+
       if (key.match(/^en\[\d+]$/)) {
         event.name = value;
       } else if (param.paramName) {
@@ -517,6 +517,22 @@ export function parseGA4Request(url, postData = null) {
           value: param.value,
           type: param.paramType
         };
+      }
+
+      // Handle products within batched events (pr1[0], pr1[1], etc.)
+      if (param.productIndex !== undefined) {
+        if (!event.products) event.products = {};
+        if (!event.products[param.productIndex]) {
+          event.products[param.productIndex] = {};
+        }
+        if (param.compressedProduct) {
+          for (const [fieldName, fieldValue] of Object.entries(param.compressedProduct)) {
+            event.products[param.productIndex][fieldName] = fieldValue;
+          }
+        } else {
+          const simpleField = param.field.replace(/^Product \d+ /, '');
+          event.products[param.productIndex][simpleField] = value;
+        }
       }
     }
     // Handle single event (non-batched)
