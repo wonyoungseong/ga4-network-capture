@@ -16,3 +16,8 @@ dist/
 # IDE
 .vscode/
 .idea/
+
+# Server data
+server/data/
+server/node_modules/
+server/.env

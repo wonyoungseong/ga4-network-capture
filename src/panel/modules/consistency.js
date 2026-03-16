@@ -3,12 +3,13 @@
  * Tracks parameter values across events, detects changes, group-based login tracking
  */
 
-import { escapeHtml, showToast, showConfirmDialog } from './ui-utils.js';
+import { escapeHtml, showToast } from './ui-utils.js';
 
 // ===== Constants =====
 
 const DEFAULT_CONSISTENCY_PARAMS = ['login_id_gcid', 'login_id_cid'];
 const LOGIN_ID_PARAM = 'login_id_gcid';
+const SESSION_ID_KEY = 'sid'; // GA4 common parameter for session ID
 
 // ===== Internal State =====
 
@@ -26,6 +27,13 @@ let currentHistoryParam = null;
 let currentHistoryGroup = null;
 let consistencyRenderTimer = null;
 let consistencyConfigSnapshot = null;
+
+// Suppressed login change transitions (don't show notification for these)
+const suppressedTransitions = new Set(); // "oldId→newId" strings
+let loginChangeNotificationTimer = null;
+
+// Pending login change awaiting user confirmation
+let pendingLoginChange = null; // { prevLoginId, newLoginId, sessionId }
 
 // ===== DI references =====
 let _elements = {};
@@ -147,13 +155,14 @@ export function clearConsistencyTracker() {
   updateConsistencyStats();
 }
 
-function createNewGroup(loginId, timestamp) {
+function createNewGroup(loginId, timestamp, sessionId) {
   paramConsistencyTracker.groupCounter++;
   const groupKey = `group_${paramConsistencyTracker.groupCounter}`;
-  const groupName = `\ub85c\uadf8\uc778 ${paramConsistencyTracker.groupCounter}`;
+  const groupName = `\uc720\uc800ID ${paramConsistencyTracker.groupCounter}`;
 
   paramConsistencyTracker.groups[groupKey] = {
     loginId: loginId || 'unknown',
+    sessionId: sessionId || null,
     groupKey,
     groupName,
     startTime: timestamp,
@@ -171,6 +180,39 @@ function getCurrentGroup(timestamp) {
   return createNewGroup(null, timestamp);
 }
 
+/**
+ * Compare two values handling GA4 URL truncation (~100 chars).
+ * If one is a prefix of the other, they're considered the same.
+ */
+function isTruncatedMatch(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a === 'undefined' || b === 'undefined') return a === b;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length > b.length ? a : b;
+  return longer.startsWith(shorter);
+}
+
+/**
+ * Compare two login IDs using truncation-aware matching.
+ */
+function isSameLoginId(a, b) {
+  return isTruncatedMatch(a, b);
+}
+
+/**
+ * Find existing group by loginId (to avoid duplicate groups for same login).
+ * Uses prefix matching to handle truncated values.
+ */
+function findGroupByLoginId(loginId) {
+  for (const group of Object.values(paramConsistencyTracker.groups)) {
+    if (isSameLoginId(group.loginId, loginId)) {
+      return group;
+    }
+  }
+  return null;
+}
+
 // ===== Tracking =====
 
 export function trackParamConsistency(request) {
@@ -183,32 +225,40 @@ export function trackParamConsistency(request) {
 
   let group = getCurrentGroup(timestamp);
 
+  // Track session ID (no group separation, just store for display)
+  const newSid = parsed.common?.[SESSION_ID_KEY];
+  if (newSid && !group.sessionId) {
+    group.sessionId = newSid;
+  }
+
   parsed.events.forEach(event => {
     const eventName = event.name;
     const eventParams = event.params || {};
 
     // Check if login_id_gcid changed (for group separation)
     if (consistencyConfig.trackedParams.includes(LOGIN_ID_PARAM)) {
-      if (isParamPresent(LOGIN_ID_PARAM, eventParams, parsed.common)) {
-        const rawLoginId = findParamValue(LOGIN_ID_PARAM, eventParams, parsed.common);
-        const newLoginId = (rawLoginId === undefined || rawLoginId === null || rawLoginId === '')
-          ? 'undefined' : String(rawLoginId);
+      const loginParamPresent = isParamPresent(LOGIN_ID_PARAM, eventParams, parsed.common);
+      const rawLoginId = loginParamPresent
+        ? findParamValue(LOGIN_ID_PARAM, eventParams, parsed.common)
+        : undefined;
+      const newLoginId = (rawLoginId === undefined || rawLoginId === null || rawLoginId === '')
+        ? 'undefined' : String(rawLoginId);
+      const currentLoginId = group.loginId;
 
-        const currentLoginId = group.loginId;
+      const isChanged = currentLoginId && currentLoginId !== 'unknown'
+        && !isSameLoginId(currentLoginId, newLoginId);
+      const isLoginAfterLogout = currentLoginId === 'undefined' && newLoginId !== 'undefined';
 
-        if (currentLoginId && currentLoginId !== 'unknown' && currentLoginId !== newLoginId) {
-          if (newLoginId === 'undefined') {
-            group.loginId = 'undefined';
-          } else if (isBatchProcessing) {
-            group = createNewGroup(newLoginId, timestamp);
-          } else {
-            showLoginChangeConfirm(currentLoginId, newLoginId, timestamp);
-          }
-        } else if (!currentLoginId || currentLoginId === 'unknown') {
-          if (newLoginId !== 'undefined') {
-            group.loginId = newLoginId;
-          }
+      if (isChanged || isLoginAfterLogout) {
+        // login_id_gcid changed → show notification (only once per change)
+        if (!isBatchProcessing && !pendingLoginChange) {
+          pendingLoginChange = { prevLoginId: currentLoginId, newLoginId, sessionId: group.sessionId };
+          showLoginChangeNotification(currentLoginId, newLoginId, group.sessionId);
         }
+      } else if (currentLoginId === 'unknown') {
+        group.loginId = newLoginId;
+      } else if (currentLoginId && newLoginId.length > currentLoginId.length && isSameLoginId(currentLoginId, newLoginId)) {
+        group.loginId = newLoginId;
       }
     }
 
@@ -235,16 +285,25 @@ export function trackParamConsistency(request) {
       const tracker = group.params[paramName];
       const previousValue = tracker.currentValue;
 
+      // Use prefix matching to handle GA4 URL truncation (~100 chars)
+      const isSame = isTruncatedMatch(previousValue, value);
+
       tracker.history.push({
         value,
         eventName,
         timestamp,
         pageUrl,
-        changed: previousValue !== value
+        changed: !isSame
       });
 
-      if (previousValue !== value) {
+      if (!isSame) {
         tracker.currentValue = value;
+      } else if (value.length > previousValue.length) {
+        // Keep the longer (full) value
+        tracker.currentValue = value;
+        if (isTruncatedMatch(tracker.firstValue, value)) {
+          tracker.firstValue = value;
+        }
       }
     });
   });
@@ -298,7 +357,7 @@ function updateConsistencyStats() {
       const tracker = currentGroup.params[paramName];
       if (!tracker || tracker.history.length === 0) return;
 
-      if (tracker.firstValue === tracker.currentValue) {
+      if (isTruncatedMatch(tracker.firstValue, tracker.currentValue)) {
         consistentCount++;
       } else {
         inconsistentCount++;
@@ -307,7 +366,7 @@ function updateConsistencyStats() {
   }
 
   if (_elements.consistencyStats) {
-    const groupInfo = groupCount > 0 ? ` | \ub85c\uadf8\uc778: ${groupCount}\uac1c` : '';
+    const groupInfo = groupCount > 0 ? ` | \uc720\uc800ID: ${groupCount}\uac1c` : '';
     _elements.consistencyStats.textContent = `\ucd94\uc801: ${trackedCount}\uac1c | \uc77c\uad00: ${consistentCount}\uac1c | \ubd88\uc77c\uce58: ${inconsistentCount}\uac1c${groupInfo}`;
   }
 }
@@ -355,13 +414,15 @@ export function renderConsistencyView() {
       const loginIdDisplay = group.loginId && group.loginId !== 'unknown'
         ? group.loginId.substring(0, 20) + (group.loginId.length > 20 ? '...' : '')
         : '(\ubbf8\ud655\uc778)';
+      const sidDisplay = group.sessionId ? `SID: ${group.sessionId}` : '';
 
       html += `
         <tr class="login-group-header-row">
           <td colspan="6">
             <div class="login-group-header-content">
               <span class="login-group-badge">${escapeHtml(group.groupName)}</span>
-              <span class="login-group-id">Login ID: ${escapeHtml(loginIdDisplay)}</span>
+              <span class="login-group-id">Login: ${escapeHtml(loginIdDisplay)}</span>
+              ${sidDisplay ? `<span class="login-group-id">${escapeHtml(sidDisplay)}</span>` : ''}
               <span class="login-group-time">${groupTime}</span>
               <button class="btn-delete-group" data-group="${escapeHtml(groupKey)}" title="\uc774 \uc138\uc158 \uc0ad\uc81c">&times;</button>
             </div>
@@ -372,7 +433,7 @@ export function renderConsistencyView() {
       consistencyConfig.trackedParams.forEach(paramName => {
         const tracker = group.params[paramName];
         const hasData = tracker && tracker.history.length > 0;
-        const isConsistent = hasData && tracker.firstValue === tracker.currentValue;
+        const isConsistent = hasData && isTruncatedMatch(tracker.firstValue, tracker.currentValue);
         const changeCount = hasData ? tracker.history.filter(h => h.changed).length : 0;
 
         let statusBadge, statusClass;
@@ -537,7 +598,7 @@ function startManualNewGroup() {
     return;
   }
 
-  const group = createNewGroup(null, Date.now());
+  const group = createNewGroup(null, Date.now(), currentGroup.sessionId);
   showToast(`${group.groupName} \uc2dc\uc791`, 'success');
   closeConsistencyHistoryPanel();
   renderConsistencyView();
@@ -569,32 +630,107 @@ function deleteConsistencyGroup(groupKey) {
   showToast(`${group.groupName} \uc0ad\uc81c\ub428`);
 }
 
-function showLoginChangeConfirm(prevLoginId, newLoginId, timestamp) {
-  const isFromLogout = prevLoginId === 'undefined';
-  const prevDisplay = isFromLogout ? '(\ub85c\uadf8\uc544\uc6c3 \uc0c1\ud0dc)' : escapeHtml(prevLoginId);
-  const prevClass = isFromLogout ? ' logout' : '';
+/**
+ * Show non-blocking blinking notification for login ID or session change.
+ * Appears below .tab-nav. Auto-disappears after 10 seconds.
+ */
+function showChangeNotification(label, prevDisplay, newDisplay, sessionId) {
+  const transitionKey = `${prevDisplay}\u2192${newDisplay}`;
 
-  const messageHTML = `
-    <div>\ub85c\uadf8\uc778 ID\uac00 \ubcc0\uacbd\ub418\uc5c8\uc2b5\ub2c8\ub2e4.</div>
-    <div class="confirm-values">
-      <span class="confirm-label">\uc774\uc804 \uac12</span>
-      <span class="confirm-value${prevClass}">${prevDisplay}</span>
-      <div class="confirm-arrow">\u2193</div>
-      <span class="confirm-label">\uc0c8 \uac12</span>
-      <span class="confirm-value">${escapeHtml(newLoginId)}</span>
+  // Skip if this transition is suppressed
+  if (suppressedTransitions.has(transitionKey)) {
+    pendingLoginChange = null;
+    return;
+  }
+
+  // Remove existing notification if any
+  dismissChangeNotification();
+
+  const notifId = 'consistency-change-notification';
+
+  const notif = document.createElement('div');
+  notif.id = notifId;
+  notif.className = 'login-change-notification blink';
+  notif.innerHTML = `
+    <div class="login-notif-content">
+      <span class="login-notif-icon">${escapeHtml(label)}</span>
+      <span class="login-notif-prev">${escapeHtml(prevDisplay)}</span>
+      <span class="login-notif-arrow">\u2192</span>
+      <span class="login-notif-new">${escapeHtml(newDisplay)}</span>
     </div>
-    <div>\uc0c8\ub85c\uc6b4 \uc0ac\uc6a9\uc790\ub85c \ub85c\uadf8\uc778\ud55c \uacbd\uc6b0 <b>\uc0c8 \uadf8\ub8f9 \uc0dd\uc131</b>\uc744 \uc120\ud0dd\ud558\uc138\uc694.</div>
-    <div>\ub3d9\uc77c \uc0ac\uc6a9\uc790\uc778\ub370 \uac12\uc774 \ubc14\ub010 \uacbd\uc6b0 <b>\ud604\uc7ac \uadf8\ub8f9 \uc720\uc9c0</b>\ub97c \uc120\ud0dd\ud558\uba74 \ubd88\uc77c\uce58\ub85c \uae30\ub85d\ub429\ub2c8\ub2e4.</div>
+    <div class="login-notif-actions">
+      <button class="login-notif-confirm">\uc0c8 \uadf8\ub8f9 \uc0dd\uc131</button>
+      <button class="login-notif-ignore">\uc0dd\uc131\ud558\uc9c0 \uc54a\uc74c</button>
+      <label class="login-notif-suppress">
+        <input type="checkbox" id="suppress-change-notif">
+        <span>\ub2e4\uc2dc \ud45c\uc2dc \uc548 \ud568</span>
+      </label>
+    </div>
   `;
 
-  showConfirmDialog('\ud83d\udd04 \ub85c\uadf8\uc778 ID \ubcc0\uacbd \uac10\uc9c0', messageHTML, '\uc0c8 \uadf8\ub8f9 \uc0dd\uc131', '\ud604\uc7ac \uadf8\ub8f9 \uc720\uc9c0')
-    .then(shouldCreate => {
-      if (shouldCreate) {
-        createNewGroup(newLoginId, timestamp);
-        showToast(`\uc0c8 \ub85c\uadf8\uc778 \uadf8\ub8f9 \uc0dd\uc131`, 'success');
-      }
-      renderConsistencyView();
-    });
+  // Insert right after .tab-nav
+  const tabNav = document.querySelector('.tab-nav');
+  if (tabNav && tabNav.parentNode) {
+    tabNav.parentNode.insertBefore(notif, tabNav.nextSibling);
+  }
+
+  // Blink the Consistency tab button in tab-nav
+  const consistencyTabBtn = document.querySelector('.tab-btn[data-tab="consistency"]');
+  if (consistencyTabBtn) {
+    consistencyTabBtn.classList.add('tab-alert-blink');
+  }
+
+  // Confirm button → always create NEW group
+  notif.querySelector('.login-notif-confirm').addEventListener('click', () => {
+    if (!pendingLoginChange) return;
+    const { newLoginId: loginId, sessionId: sid } = pendingLoginChange;
+
+    createNewGroup(loginId, Date.now(), sid);
+    pendingLoginChange = null;
+    dismissChangeNotification();
+    renderConsistencyView();
+    const displayId = loginId === 'undefined' ? '(logout)' : loginId.substring(0, 20) + '...';
+    showToast(`\uc0c8 \uc720\uc800ID \uadf8\ub8f9 \uc0dd\uc131: ${displayId}`, 'success');
+  });
+
+  // Ignore button → don't create group, keep tracking in current group
+  notif.querySelector('.login-notif-ignore').addEventListener('click', () => {
+    applySuppressionIfChecked(transitionKey);
+    pendingLoginChange = null;
+    dismissChangeNotification();
+    showToast('\uc720\uc800ID \ubcc0\uacbd \ubb34\uc2dc\ub428', 'info');
+  });
+
+  // No auto-dismiss — notification stays until user confirms or dismisses
+}
+
+/** Login change triggers notification with confirm button */
+function showLoginChangeNotification(prevLoginId, newLoginId, sessionId) {
+  const prevDisplay = prevLoginId === 'undefined' ? '(logout)' : prevLoginId;
+  showChangeNotification('\uc0c8\ub85c\uc6b4 \uc720\uc800ID', prevDisplay, newLoginId, sessionId);
+}
+
+function applySuppressionIfChecked(transitionKey) {
+  const checkbox = document.getElementById('suppress-change-notif');
+  if (checkbox && checkbox.checked) {
+    suppressedTransitions.add(transitionKey);
+  }
+}
+
+function dismissChangeNotification() {
+  if (loginChangeNotificationTimer) {
+    clearTimeout(loginChangeNotificationTimer);
+    loginChangeNotificationTimer = null;
+  }
+  const existing = document.getElementById('consistency-change-notification');
+  if (existing) {
+    existing.remove();
+  }
+  // Stop tab button blinking
+  const consistencyTabBtn = document.querySelector('.tab-btn[data-tab="consistency"]');
+  if (consistencyTabBtn) {
+    consistencyTabBtn.classList.remove('tab-alert-blink');
+  }
 }
 
 function closeConsistencyHistoryPanel() {

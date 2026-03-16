@@ -12,6 +12,7 @@
       <button class="tab-btn active" data-tab="capture">Capture</button>
       <button class="tab-btn" data-tab="schema">Schema</button>
       <button class="tab-btn" data-tab="funnel">Item Funnel</button>
+      <button class="tab-btn" data-tab="promo-funnel">Promo Funnel</button>
       <button class="tab-btn" data-tab="consistency">Consistency</button>
       <div class="tab-indicator" id="schema-indicator" style="display: none;">
         <span class="indicator-dot"></span>
@@ -65,6 +66,10 @@
           <select id="filter-event" class="filter-select">
             <option value="">All Events</option>
           </select>
+          <select id="filter-measurement" class="filter-select">
+            <option value="">All MIDs</option>
+          </select>
+          <button id="btn-save-mid-filter" class="btn btn-sm" title="현재 선택된 MID를 기본 필터로 저장">MID 저장</button>
         </div>
         <div class="toolbar-right">
           <span id="request-count" class="count-badge">0 requests</span>
@@ -250,6 +255,70 @@
       </div>
     </div>
 
+    <!-- Promo Funnel Tab -->
+    <div class="tab-content" id="tab-promo-funnel">
+      <!-- Promo Funnel Toolbar -->
+      <div class="funnel-toolbar">
+        <div class="funnel-tabs">
+          <button class="promo-tab-btn funnel-tab-btn active" data-promo-tab="flow">프로모션 흐름</button>
+          <button class="promo-tab-btn funnel-tab-btn" data-promo-tab="items">프로모션별 상세</button>
+          <button class="promo-tab-btn funnel-tab-btn" data-promo-tab="diff">일관성 체크</button>
+        </div>
+        <div class="funnel-toolbar-right">
+          <span id="promo-funnel-stats" class="count-badge">프로모션: 0개 | 이벤트: 0건</span>
+          <button id="btn-promo-funnel-settings" class="btn" title="Promo Funnel Settings">
+            <span class="icon">&#9881;</span> 설정
+          </button>
+        </div>
+      </div>
+
+      <!-- Promo Funnel Tab Panels -->
+      <div class="funnel-content">
+        <!-- Flow View (Matrix) -->
+        <div id="promo-tab-flow" class="funnel-tab-panel active">
+          <div id="promo-flow-empty" class="empty-state">
+            <div class="empty-icon">&#128202;</div>
+            <div class="empty-title">프로모션 데이터가 없습니다</div>
+            <div class="empty-subtitle">프로모션 이벤트(view_promotion, select_promotion 등)가 캡처되면 여기에 표시됩니다</div>
+          </div>
+          <div id="promo-flow-content" class="funnel-flow-container" style="display: none;">
+            <table class="funnel-matrix-table" id="promo-matrix-table">
+              <thead id="promo-matrix-head"></thead>
+              <tbody id="promo-matrix-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Items View (Cards) -->
+        <div id="promo-tab-items" class="funnel-tab-panel">
+          <div id="promo-items-empty" class="empty-state">
+            <div class="empty-icon">&#127991;</div>
+            <div class="empty-title">프로모션 데이터가 없습니다</div>
+            <div class="empty-subtitle">프로모션 이벤트가 캡처되면 프로모션별 상세 히스토리가 표시됩니다</div>
+          </div>
+          <div id="promo-items-content" class="funnel-items-container" style="display: none;"></div>
+        </div>
+
+        <!-- Diff View (Consistency Check) -->
+        <div id="promo-tab-diff" class="funnel-tab-panel">
+          <div class="funnel-diff-header">
+            <label for="promo-diff-search">프로모션 검색:</label>
+            <input type="text" id="promo-diff-search" class="filter-input" placeholder="promotion_name 검색...">
+            <label for="promo-diff-select">프로모션 선택:</label>
+            <select id="promo-diff-select" class="filter-select">
+              <option value="">-- 프로모션을 선택하세요 --</option>
+            </select>
+          </div>
+          <div id="promo-diff-empty" class="empty-state">
+            <div class="empty-icon">&#128269;</div>
+            <div class="empty-title">프로모션을 선택하세요</div>
+            <div class="empty-subtitle">선택한 프로모션의 이벤트간 파라미터 일관성을 비교합니다</div>
+          </div>
+          <div id="promo-diff-content" class="funnel-diff-container" style="display: none;"></div>
+        </div>
+      </div>
+    </div>
+
     <!-- Consistency Tab -->
     <div class="tab-content" id="tab-consistency">
       <!-- Consistency Toolbar -->
@@ -258,8 +327,8 @@
           <button id="btn-consistency-settings" class="btn" title="추적 파라미터 설정">
             <span class="icon">&#9881;</span> 파라미터 설정
           </button>
-          <button id="btn-consistency-new-group" class="btn btn-secondary" title="현재 시점부터 새 로그인 그룹 시작">
-            <span class="icon">&#128100;</span> 새 세션
+          <button id="btn-consistency-new-group" class="btn btn-secondary" title="현재 시점부터 새 유저ID 그룹 시작">
+            <span class="icon">&#128100;</span> 새 유저ID
           </button>
           <button id="btn-consistency-clear" class="btn" title="추적 데이터 초기화">
             <span class="icon">&#128465;</span> 초기화
@@ -332,6 +401,26 @@
       <div class="modal-footer">
         <button id="btn-reset-funnel" class="btn">기본값으로 초기화</button>
         <button id="btn-save-funnel" class="btn btn-primary">저장</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Promo Funnel Settings Modal -->
+  <div id="promo-funnel-settings-modal" class="modal">
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <span>프로모션 퍼널 설정</span>
+        <button class="btn-close" id="promo-funnel-settings-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="funnel-steps-list" id="promo-funnel-steps-list">
+          <!-- Promo funnel steps will be dynamically generated -->
+        </div>
+        <button id="btn-promo-add-step" class="btn btn-sm">+ 스텝 추가</button>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-promo-reset-funnel" class="btn">기본값으로 초기화</button>
+        <button id="btn-promo-save-funnel" class="btn btn-primary">저장</button>
       </div>
     </div>
   </div>
@@ -439,6 +528,7 @@
         <button id="btn-qa-cancel" class="btn">취소</button>
         <button id="btn-qa-save" class="btn btn-secondary">💾 저장 (나중에 내보내기)</button>
         <button id="btn-qa-export" class="btn btn-primary">📦 ZIP 바로 내보내기</button>
+        <button id="btn-qa-share" class="btn btn-share">🔗 공유 링크 생성</button>
       </div>
     </div>
   </div>
@@ -454,6 +544,7 @@
             <span>전체</span>
           </label>
           <button id="btn-clear-recordings" class="btn btn-sm btn-danger" title="모두 삭제">삭제</button>
+          <button id="btn-share-config" class="btn btn-sm" title="공유 서버 설정">⚙ 서버</button>
           <button class="btn-close" id="recording-list-close">&times;</button>
         </div>
       </div>
@@ -479,6 +570,9 @@
           <span id="selected-count">0</span>개 선택됨
         </div>
         <div class="footer-actions">
+          <button id="btn-share-selected" class="btn btn-share" disabled>
+            🔗 공유
+          </button>
           <button id="btn-export-selected" class="btn btn-primary" disabled>
             📦 선택 항목 ZIP 내보내기
           </button>
@@ -575,6 +669,68 @@
     </div>
   </div>
 
+  <!-- Upload Progress Modal -->
+  <div id="upload-progress-modal" class="modal">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <span>업로드 중...</span>
+      </div>
+      <div class="modal-body">
+        <div class="upload-progress-container">
+          <div class="upload-progress-bar">
+            <div id="upload-progress-fill" class="upload-progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="upload-progress-text" class="upload-progress-text">0%</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Share URL Modal -->
+  <div id="share-url-modal" class="modal">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <span>공유 링크 생성 완료</span>
+        <button class="btn-close" id="share-url-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin-bottom: 12px; color: #9d9d9d;">아래 링크를 공유하세요:</p>
+        <div class="share-url-box">
+          <input type="text" id="share-url-input" class="filter-input" readonly>
+          <button id="btn-copy-share-url" class="btn btn-primary btn-sm">복사</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-open-share-url" class="btn btn-secondary">새 탭에서 열기</button>
+        <button id="btn-close-share-modal" class="btn">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Share Config Modal -->
+  <div id="share-config-modal" class="modal">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <span>공유 서버 설정</span>
+        <button class="btn-close" id="share-config-close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="share-server-url">서버 URL *</label>
+          <input type="text" id="share-server-url" class="filter-input" placeholder="https://betc.co.kr">
+        </div>
+        <div class="form-group">
+          <label for="share-api-key">API Key (선택)</label>
+          <input type="text" id="share-api-key" class="filter-input" placeholder="API key (없으면 비워두세요)">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-share-config-cancel" class="btn">취소</button>
+        <button id="btn-share-config-save" class="btn btn-primary">저장 후 업로드</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div id="toast-container" class="toast-container"></div>
 
@@ -582,6 +738,8 @@
   <script src="../libs/xlsx.mini.min.js"></script>
   <script src="../libs/exceljs.min.js"></script>
   <script src="../libs/jszip.min.js"></script>
+  <!-- Module error diagnostic (must load before panel.js) -->
+  <script src="panel-diagnostic.js"></script>
   <script type="module" src="panel.js"></script>
 </body>
 </html>

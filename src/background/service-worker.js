@@ -446,8 +446,13 @@ async function executeScreenshotCapture(tabId, documentId) {
   }
 
   try {
-    // Capture visible tab
-    const dataUrl = await chrome.tabs.captureVisibleTab(null, {
+    // Get the tab's windowId - service workers have no "current window",
+    // so passing null to captureVisibleTab fails with activeTab error
+    const tab = await chrome.tabs.get(tabId);
+    const windowId = tab.windowId;
+
+    // Capture visible tab with explicit windowId
+    const dataUrl = await chrome.tabs.captureVisibleTab(windowId, {
       format: 'png',
       quality: 80
     });
@@ -471,8 +476,10 @@ async function executeScreenshotCapture(tabId, documentId) {
 
     console.log('[GA4 Capture] Screenshot captured for visit:', visit.visitId);
   } catch (error) {
-    // Silently ignore tab dragging errors - not a real failure
-    if (error.message?.includes('Tabs cannot be edited right now')) {
+    // Silently ignore tab-related errors - not a real failure
+    if (error.message?.includes('Tabs cannot be edited right now') ||
+        error.message?.includes('No tab with id') ||
+        error.message?.includes('activeTab')) {
       return;
     }
 

@@ -97,7 +97,7 @@ body {
   flex: 1;
   display: flex;
   gap: 8px;
-  max-width: 500px;
+  max-width: 650px;
 }
 
 .btn {
@@ -137,6 +137,17 @@ body {
 .btn-secondary:hover {
   background: #4a4a4a;
   border-color: #6a6a6a;
+}
+
+.btn-share {
+  background: #2d5a3d;
+  border-color: #4ec9b0;
+  color: #4ec9b0;
+}
+
+.btn-share:hover {
+  background: #3d6a4d;
+  border-color: #5ed9c0;
 }
 
 .icon {
@@ -381,6 +392,101 @@ body.resizing * {
 
 .detail-panel.visible {
   display: flex;
+}
+
+/* Compact mode: when detail panel is open, shrink request list */
+.request-list-container.compact {
+  flex: none;
+  width: 200px;
+  min-width: 120px;
+}
+
+.request-list-container.compact .col-screenshot,
+.request-list-container.compact .col-status,
+.request-list-container.compact .col-schema,
+.request-list-container.compact .col-measurement,
+.request-list-container.compact .col-page {
+  display: none;
+}
+
+.request-list-container.compact .col-time {
+  width: 55px;
+}
+
+.request-list-container.compact .col-event {
+  width: auto;
+}
+
+.request-list-container.compact .request-table td {
+  max-width: 140px;
+  padding: 6px 6px;
+}
+
+.request-list-container.compact .request-table th {
+  padding: 8px 6px;
+}
+
+/* Expanded detail panel takes remaining space */
+.detail-panel.expanded {
+  flex: 1;
+  width: auto;
+  max-width: none;
+}
+
+/* Event name: full vs compact display */
+.event-name-full,
+.event-name-compact {
+  font-weight: 500;
+  color: #ce9178;
+}
+
+.event-name-compact {
+  display: none;
+}
+
+.batch-count {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  background: #3c3c3c;
+  color: #9cdcfe;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+/* Compact mode: show compact name, hide full name */
+.request-list-container.compact .event-name-full {
+  display: none;
+}
+
+.request-list-container.compact .event-name-compact {
+  display: inline;
+}
+
+/* Compact mode: tooltip for batched events */
+.request-list-container.compact .col-event {
+  position: relative;
+}
+
+.request-list-container.compact .col-event[data-batch-events]:not([data-batch-events=""]):hover::after {
+  content: attr(data-batch-events);
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  transform: translateY(-50%);
+  margin-left: 8px;
+  padding: 6px 10px;
+  background: #1e1e1e;
+  border: 1px solid #4c4c4c;
+  border-radius: 4px;
+  color: #d4d4d4;
+  font-size: 11px;
+  white-space: nowrap;
+  z-index: 100;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
 }
 
 .detail-header {
@@ -2138,6 +2244,16 @@ body.resizing * {
   font-size: 11px;
 }
 
+#btn-save-mid-filter {
+  margin-left: 4px;
+  white-space: nowrap;
+}
+#btn-save-mid-filter.active {
+  background: #2ea04370;
+  border-color: #2ea043;
+  color: #7ee787;
+}
+
 /* Dropdown option with inconsistency indicator */
 #diff-item-select option.has-inconsistency {
   color: #f48771;
@@ -2148,6 +2264,28 @@ body.resizing * {
   font-size: 10px;
   color: #6d6d6d;
   margin-left: 8px;
+}
+
+/* ===== Promo Funnel Source Badges ===== */
+
+.promo-source-badge {
+  display: inline-block;
+  font-size: 9px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  margin-left: 4px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+.promo-source-badge.item_scope {
+  background: #264f78;
+  color: #9cdcfe;
+}
+
+.promo-source-badge.event_params {
+  background: #4b3621;
+  color: #dcdcaa;
 }
 
 /* ===== Recording Feature Styles ===== */
@@ -2663,6 +2801,45 @@ body.resizing * {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* Upload Progress */
+.upload-progress-container {
+  text-align: center;
+  padding: 8px 0;
+}
+
+.upload-progress-bar {
+  width: 100%;
+  height: 8px;
+  background: #3c3c3c;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.upload-progress-fill {
+  height: 100%;
+  background: #0e639c;
+  border-radius: 4px;
+  transition: width 0.3s ease;
+}
+
+.upload-progress-text {
+  font-size: 13px;
+  color: #9d9d9d;
+}
+
+/* Share URL Box */
+.share-url-box {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.share-url-box input {
+  flex: 1;
+  font-size: 12px;
 }
 
 /* Toast Notification */
@@ -3857,6 +4034,110 @@ body.resizing * {
 
 .summary-label {
   color: #9d9d9d;
+}
+
+/* Login change notification bar */
+.login-change-notification {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 16px;
+  background: #1a3a2a;
+  border-bottom: 2px solid #2ea043;
+  font-size: 12px;
+  z-index: 100;
+  position: relative;
+}
+.login-change-notification.blink {
+  animation: loginNotifBlink 1s ease-in-out 5;
+}
+@keyframes loginNotifBlink {
+  0%, 100% { background: #1a3a2a; }
+  50% { background: #2a5a3a; border-bottom-color: #7ee787; }
+}
+.tab-btn.tab-alert-blink {
+  animation: tabAlertBlink 0.8s ease-in-out 12;
+  color: #7ee787 !important;
+}
+@keyframes tabAlertBlink {
+  0%, 100% { background: transparent; }
+  50% { background: #2ea04350; }
+}
+.login-notif-content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.login-notif-icon {
+  font-weight: bold;
+  color: #7ee787;
+  padding: 2px 8px;
+  background: #2ea04330;
+  border-radius: 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.login-notif-prev {
+  color: #9d9d9d;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.login-notif-arrow {
+  color: #7ee787;
+  font-size: 14px;
+}
+.login-notif-new {
+  color: #e6e6e6;
+  font-weight: bold;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.login-notif-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.login-notif-suppress {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #9d9d9d;
+  font-size: 11px;
+  cursor: pointer;
+}
+.login-notif-suppress input[type="checkbox"] {
+  cursor: pointer;
+}
+.login-notif-confirm {
+  background: #2ea043;
+  border: 1px solid #3fb950;
+  color: #fff;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 3px 10px;
+  border-radius: 4px;
+  font-weight: bold;
+}
+.login-notif-confirm:hover {
+  background: #3fb950;
+}
+.login-notif-ignore {
+  background: #6d6d6d30;
+  border: 1px solid #6d6d6d;
+  color: #9d9d9d;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 3px 10px;
+  border-radius: 4px;
+}
+.login-notif-ignore:hover {
+  background: #6d6d6d50;
+  color: #e6e6e6;
 }
 
 /* Login group header row in consistency table */

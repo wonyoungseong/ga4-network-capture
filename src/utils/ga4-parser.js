@@ -4,6 +4,12 @@
  * Based on Omnibug's GoogleAnalytics4Provider
  */
 
+import {
+  PRODUCT_ABBREV_TO_DISPLAY,
+  PROMO_ABBREV_TO_DISPLAY,
+  IMPRESSION_ABBREV_TO_DISPLAY
+} from './ga4-constants.js';
+
 export const GA4_PARAMS = {
   // Core Parameters
   v: { name: 'Protocol Version', group: 'general' },
@@ -197,19 +203,6 @@ export function parsePostData(postData = '') {
  * @returns {Object} Parsed product with field names
  */
 function parseCompressedProduct(compressedValue) {
-  // 3-char keys must be checked first (ca2, ca3, ca4, ca5)
-  const lookup3 = {
-    ca2: 'Category2', ca3: 'Category3', ca4: 'Category4', ca5: 'Category5'
-  };
-
-  // 2-char keys
-  const lookup2 = {
-    id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
-    va: 'Variant', pr: 'Price', qt: 'Quantity', cc: 'Coupon Code',
-    ps: 'Position', ds: 'Discount', ln: 'List Name', li: 'List ID',
-    lp: 'List Position', af: 'Affiliation'
-  };
-
   const result = {};
   const customDimKeys = {};  // k0 -> "apg_brand_code"
   const customDimVals = {};  // v0 -> "11177"
@@ -225,10 +218,10 @@ function parseCompressedProduct(compressedValue) {
     // Try 3-char key first (ca2, ca3, ca4, ca5)
     if (part.length >= 3) {
       const key3 = part.substring(0, 3).toLowerCase();
-      if (lookup3[key3]) {
+      if (PRODUCT_ABBREV_TO_DISPLAY[key3]) {
         key = key3;
         value = part.substring(3);
-        fieldName = lookup3[key3];
+        fieldName = PRODUCT_ABBREV_TO_DISPLAY[key3];
         result[fieldName] = value;
         continue;
       }
@@ -259,7 +252,7 @@ function parseCompressedProduct(compressedValue) {
       continue;
     }
 
-    fieldName = lookup2[key];
+    fieldName = PRODUCT_ABBREV_TO_DISPLAY[key];
     if (fieldName) {
       result[fieldName] = value;
     } else {
@@ -353,8 +346,7 @@ function handleQueryParam(name, value) {
   }
   // Promotions: promo1id, promo1nm, etc. (also handles batched: promo1id[0])
   else if (/^promo(\d+)([a-z]{2})(?:\[\d+\])?$/i.test(name)) {
-    const lookup = { id: 'ID', nm: 'Name', cr: 'Creative', ps: 'Position' };
-    const type = lookup[RegExp.$2] || RegExp.$2;
+    const type = PROMO_ABBREV_TO_DISPLAY[RegExp.$2] || RegExp.$2;
     result = {
       key: name,
       field: `Promotion ${RegExp.$1} ${type}`,
@@ -378,13 +370,8 @@ function handleQueryParam(name, value) {
   }
   // Products: pr1id, pr1nm, pr1br, etc. (also handles batched: pr1id[0])
   else if (/^pr(\d+)([a-z]{2}\d*)(?:\[(\d+)\])?$/i.test(name)) {
-    const lookup = {
-      id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
-      va: 'Variant', pr: 'Price', qt: 'Quantity', cc: 'Coupon Code', ps: 'Position',
-      ln: 'List Name', li: 'List ID', lp: 'List Position', ds: 'Discount'
-    };
     const fieldKey = RegExp.$2.toLowerCase();
-    const type = lookup[fieldKey] || fieldKey;
+    const type = PRODUCT_ABBREV_TO_DISPLAY[fieldKey] || fieldKey;
     const eventIndex = RegExp.$3 !== '' ? parseInt(RegExp.$3, 10) : undefined;
     result = {
       key: name,
@@ -420,11 +407,7 @@ function handleQueryParam(name, value) {
   }
   // Impression list products: il1pi1id, il1pi1nm, etc. (also handles batched)
   else if (/^il(\d+)pi(\d+)([a-z]{2})(?:\[\d+\])?$/i.test(name)) {
-    const lookup = {
-      id: 'ID', nm: 'Name', br: 'Brand', ca: 'Category',
-      va: 'Variant', pr: 'Price', ps: 'Position'
-    };
-    const type = lookup[RegExp.$3] || RegExp.$3;
+    const type = IMPRESSION_ABBREV_TO_DISPLAY[RegExp.$3] || RegExp.$3;
     result = {
       key: name,
       field: `Impression List ${RegExp.$1} Product ${RegExp.$2} ${type}`,

@@ -3,6 +3,8 @@
  * Dynamically extracts GA4 event schemas from Google Tag Manager container exports
  */
 
+import { GA4_STANDARD_ITEM_FIELDS } from './ga4-constants.js';
+
 // GTM Built-in Variables List
 const GTM_BUILTIN_VARIABLES = new Set([
   'Page Hostname', 'Page Path', 'Page URL', 'Referrer',
@@ -424,7 +426,21 @@ function extractEventParameters(tag, variableGraph = null) {
 function extractItemsSchema(params, variables, variableGraph = null) {
   // Find items parameter
   const itemsParam = params.find(p => p.name === 'items');
+
+  // If no explicit items param, check for sendEcommerceData (ecommerce parameter)
   if (!itemsParam) {
+    const ecommerceParam = params.find(p => p.name === 'ecommerce' && p.type === 'ecommerce');
+    if (ecommerceParam) {
+      // sendEcommerceData: true → items come from dataLayer.ecommerce.items
+      // Return standard GA4 ecommerce item fields as default schema
+      return GA4_STANDARD_ITEM_FIELDS.map(field => ({
+        name: field,
+        source: `ecommerce.items[].${field}`,
+        sourceDescription: `dataLayer.ecommerce.items[].${field}`,
+        variableTrace: null,
+        itemsVariable: null
+      }));
+    }
     return null;
   }
 
@@ -479,6 +495,8 @@ function extractItemsSchema(params, variables, variableGraph = null) {
 
   return null;
 }
+
+// GA4_STANDARD_ITEM_FIELDS imported from ga4-constants.js
 
 /**
  * Find the main data source variable in items JavaScript code
@@ -901,10 +919,15 @@ export function getAggregatedEventSchema(eventName, schema) {
     });
   });
 
-  // Aggregate itemsSchema (deduplicate)
-  const itemsSet = new Set();
+  // Aggregate itemsSchema (deduplicate by name)
+  const itemsMap = new Map();
   matchingEvents.forEach(event => {
-    (event.itemsSchema || []).forEach(item => itemsSet.add(item));
+    (event.itemsSchema || []).forEach(item => {
+      const name = typeof item === 'string' ? item : item.name;
+      if (!itemsMap.has(name)) {
+        itemsMap.set(name, item);
+      }
+    });
   });
 
   return {
@@ -912,7 +935,7 @@ export function getAggregatedEventSchema(eventName, schema) {
     tagNames: matchingEvents.map(e => e.tagName),
     tagCount: matchingEvents.length,
     parameters: Array.from(paramMap.values()),
-    itemsSchema: Array.from(itemsSet),
+    itemsSchema: Array.from(itemsMap.values()),
     measurementId: matchingEvents[0].measurementId
   };
 }

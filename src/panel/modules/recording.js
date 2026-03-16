@@ -19,6 +19,7 @@ import {
   formatTimestamp
 } from '../../utils/qa-storage.js';
 import { exportQAReportAsZip, exportMultipleRecordingsAsZip } from '../../utils/qa-export.js';
+import { uploadQAReport, uploadMultipleRecordings, loadShareConfig, saveShareConfig } from '../../utils/report-share.js';
 
 // ===== Internal State =====
 
@@ -53,6 +54,7 @@ const RECORDING_CONFIG = {
 };
 
 let selectedRecordings = new Set();
+let _pendingShareRecordingId = null;
 
 // ===== DI references =====
 let _elements = {};
@@ -159,6 +161,47 @@ function setupRecordingListeners() {
 
   if (_elements.btnVideoExport) {
     _elements.btnVideoExport.addEventListener('click', exportCurrentRecording);
+  }
+
+  // Share buttons
+  if (_elements.btnQaShare) {
+    _elements.btnQaShare.addEventListener('click', shareQAReport);
+  }
+
+  if (_elements.btnShareSelected) {
+    _elements.btnShareSelected.addEventListener('click', shareSelectedRecording);
+  }
+
+  // Share URL modal
+  if (_elements.shareUrlClose) {
+    _elements.shareUrlClose.addEventListener('click', closeShareUrlModal);
+  }
+  if (_elements.btnCloseShareModal) {
+    _elements.btnCloseShareModal.addEventListener('click', closeShareUrlModal);
+  }
+  if (_elements.btnCopyShareUrl) {
+    _elements.btnCopyShareUrl.addEventListener('click', copyShareUrl);
+  }
+  if (_elements.btnOpenShareUrl) {
+    _elements.btnOpenShareUrl.addEventListener('click', openShareUrl);
+  }
+
+  // Share config modal
+  if (_elements.shareConfigClose) {
+    _elements.shareConfigClose.addEventListener('click', closeShareConfigModal);
+  }
+  if (_elements.btnShareConfigCancel) {
+    _elements.btnShareConfigCancel.addEventListener('click', closeShareConfigModal);
+  }
+  if (_elements.btnShareConfigSave) {
+    _elements.btnShareConfigSave.addEventListener('click', saveShareConfigAndUpload);
+  }
+  // Direct config button (in recording list header)
+  if (_elements.btnShareConfig) {
+    _elements.btnShareConfig.addEventListener('click', () => {
+      _pendingShareRecordingId = null; // No pending upload, just settings
+      showShareConfigModal();
+    });
   }
 
   [_elements.qaReportModal, _elements.recordingListModal, _elements.videoPlayerModal].forEach(modal => {
@@ -839,6 +882,10 @@ function updateSelectionUI() {
     _elements.btnExportSelected.disabled = count === 0;
   }
 
+  if (_elements.btnShareSelected) {
+    _elements.btnShareSelected.disabled = count === 0;
+  }
+
   if (_elements.recordingSelectAll) {
     const allCheckboxes = _elements.recordingListContent.querySelectorAll('.recording-checkbox input');
     const allChecked = allCheckboxes.length > 0 &&
@@ -1254,5 +1301,267 @@ async function confirmClearAllRecordings() {
   } catch (error) {
     console.error('[GA4 Capture] Failed to clear recordings:', error);
     showToast('\uc0ad\uc81c\uc5d0 \uc2e4\ud328\ud588\uc2b5\ub2c8\ub2e4.', 'error');
+  }
+}
+
+// ===== Share Functions =====
+
+/**
+ * Share QA report from QA modal (after filling in issue)
+ */
+async function shareQAReport() {
+  const issue = collectQAFormData();
+  if (!issue) return;
+
+  try {
+    const recordings = await getAllRecordings();
+    if (recordings.length === 0) {
+      showToast('저장된 녹화를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    const latestRecording = recordings[0];
+    await updateRecording(latestRecording.id, { issue });
+
+    const updatedRecording = await getRecording(latestRecording.id);
+    await performUpload(updatedRecording);
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to share QA report:', error);
+    showToast('공유 실패: ' + error.message, 'error');
+  }
+}
+
+/**
+ * Share selected recordings from recording list (single or multiple)
+ */
+async function shareSelectedRecording() {
+  if (selectedRecordings.size === 0) {
+    showToast('공유할 녹화를 선택해주세요.', 'warning');
+    return;
+  }
+
+  try {
+    const recordings = [];
+    for (const id of selectedRecordings) {
+      const rec = await getRecording(id);
+      if (!rec) continue;
+      if (!rec.issue) {
+        showToast(`"${new Date(rec.createdAt).toLocaleString('ko-KR')}" 녹화에 QA 정보가 없습니다. 먼저 편집해주세요.`, 'warning');
+        return;
+      }
+      recordings.push(rec);
+    }
+
+    if (recordings.length === 0) {
+      showToast('녹화를 찾을 수 없습니다.', 'error');
+      return;
+    }
+
+    // Sort by creation date
+    recordings.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+    await performMultiUpload(recordings);
+  } catch (error) {
+    console.error('[GA4 Capture] Failed to share recordings:', error);
+    showToast('공유 실패: ' + error.message, 'error');
+  }
+}
+
+/**
+ * Perform the actual upload with progress UI
+ */
+async function performUpload(recording) {
+  const config = await loadShareConfig();
+
+  if (!config.serverUrl) {
+    // Show config modal
+    _pendingShareRecordingId = recording.id;
+    showShareConfigModal();
+    return;
+  }
+
+  showUploadProgress();
+
+  try {
+    const result = await uploadQAReport(recording, (percent) => {
+      updateUploadProgress(percent);
+    });
+
+    hideUploadProgress();
+    closeQAModal();
+    showShareUrlModal(result.url);
+
+    await updateRecording(recording.id, { status: 'shared', shareUrl: result.url });
+    await renderRecordingList();
+    await updateRecordingListCount();
+  } catch (error) {
+    hideUploadProgress();
+    showToast('업로드 실패: ' + error.message, 'error');
+    // Show config modal so user can verify/change server URL
+    _pendingShareRecordingId = recording.id;
+    showShareConfigModal();
+  }
+}
+
+/**
+ * Upload multiple recordings with progress UI
+ */
+async function performMultiUpload(recordings) {
+  const config = await loadShareConfig();
+
+  if (!config.serverUrl) {
+    // Store IDs for pending upload after config
+    _pendingShareRecordingId = recordings.map(r => r.id);
+    showShareConfigModal();
+    return;
+  }
+
+  showUploadProgress();
+
+  try {
+    const result = await uploadMultipleRecordings(recordings, (percent) => {
+      updateUploadProgress(percent);
+    });
+
+    hideUploadProgress();
+    closeQAModal();
+    closeRecordingListModal();
+    showShareUrlModal(result.url);
+
+    for (const rec of recordings) {
+      await updateRecording(rec.id, { status: 'shared', shareUrl: result.url });
+    }
+    await updateRecordingListCount();
+  } catch (error) {
+    hideUploadProgress();
+    showToast('업로드 실패: ' + error.message, 'error');
+    // Show config modal so user can verify/change server URL
+    _pendingShareRecordingId = recordings.map(r => r.id);
+    showShareConfigModal();
+  }
+}
+
+// ===== Upload Progress UI =====
+
+function showUploadProgress() {
+  if (_elements.uploadProgressModal) {
+    _elements.uploadProgressModal.classList.add('visible');
+  }
+  updateUploadProgress(0);
+}
+
+function hideUploadProgress() {
+  if (_elements.uploadProgressModal) {
+    _elements.uploadProgressModal.classList.remove('visible');
+  }
+}
+
+function updateUploadProgress(percent) {
+  if (_elements.uploadProgressFill) {
+    _elements.uploadProgressFill.style.width = `${percent}%`;
+  }
+  if (_elements.uploadProgressText) {
+    _elements.uploadProgressText.textContent = `${percent}%`;
+  }
+}
+
+// ===== Share URL Modal =====
+
+function showShareUrlModal(url) {
+  if (_elements.shareUrlModal) {
+    _elements.shareUrlModal.classList.add('visible');
+  }
+  if (_elements.shareUrlInput) {
+    _elements.shareUrlInput.value = url;
+    _elements.shareUrlInput.select();
+  }
+}
+
+function closeShareUrlModal() {
+  if (_elements.shareUrlModal) {
+    _elements.shareUrlModal.classList.remove('visible');
+  }
+}
+
+function copyShareUrl() {
+  if (_elements.shareUrlInput) {
+    _elements.shareUrlInput.select();
+    // In DevTools, clipboard API is blocked - use manual approach
+    try {
+      document.execCommand('copy');
+      showToast('URL이 복사되었습니다.');
+    } catch {
+      showToast('Ctrl+C로 복사해주세요.', 'info');
+    }
+  }
+}
+
+function openShareUrl() {
+  const url = _elements.shareUrlInput?.value;
+  if (url) {
+    chrome.tabs.create({ url });
+    closeShareUrlModal();
+  }
+}
+
+// ===== Share Config Modal =====
+
+async function showShareConfigModal() {
+  const config = await loadShareConfig();
+
+  if (_elements.shareServerUrl) {
+    _elements.shareServerUrl.value = config.serverUrl || '';
+  }
+  if (_elements.shareApiKey) {
+    _elements.shareApiKey.value = config.apiKey || '';
+  }
+  if (_elements.shareConfigModal) {
+    _elements.shareConfigModal.classList.add('visible');
+  }
+}
+
+function closeShareConfigModal() {
+  if (_elements.shareConfigModal) {
+    _elements.shareConfigModal.classList.remove('visible');
+  }
+  _pendingShareRecordingId = null;
+}
+
+async function saveShareConfigAndUpload() {
+  const serverUrl = _elements.shareServerUrl?.value?.trim();
+  const apiKey = _elements.shareApiKey?.value?.trim() || '';
+
+  if (!serverUrl) {
+    showToast('서버 URL을 입력해주세요.', 'warning');
+    return;
+  }
+
+  await saveShareConfig({ serverUrl, apiKey });
+  closeShareConfigModal();
+  showToast('서버 설정이 저장되었습니다.');
+
+  // Resume pending upload
+  if (_pendingShareRecordingId) {
+    const ids = _pendingShareRecordingId;
+    _pendingShareRecordingId = null;
+
+    if (Array.isArray(ids)) {
+      // Multi-recording
+      const recordings = [];
+      for (const id of ids) {
+        const rec = await getRecording(id);
+        if (rec) recordings.push(rec);
+      }
+      if (recordings.length > 0) {
+        recordings.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+        await performMultiUpload(recordings);
+      }
+    } else {
+      // Single recording
+      const recording = await getRecording(ids);
+      if (recording) {
+        await performUpload(recording);
+      }
+    }
   }
 }

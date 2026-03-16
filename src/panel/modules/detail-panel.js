@@ -7,6 +7,13 @@ import { escapeHtml, copyToClipboard } from './ui-utils.js';
 import { PARAM_GROUPS } from '../../utils/ga4-parser.js';
 import { getAggregatedEventSchema } from '../../utils/gtm-parser.js';
 import { OptionalParamsStorage } from '../../utils/schema-storage.js';
+import {
+  getProductFieldValue,
+  analyzeParams,
+  analyzeItems,
+  getAdjustedCounts,
+  getAdjustedItemsCounts
+} from '../../utils/schema-comparison.js';
 
 // ===== Internal State =====
 let selectedRequest = null;
@@ -18,58 +25,6 @@ let _elements = {};
 let _getCurrentSchema = null;
 let _getCurrentParamSettings = null;
 let _updateParamSettings = null;
-
-// ===== Constants =====
-
-/**
- * Map between schema parameter names and GA4 common parameter keys
- */
-const SCHEMA_TO_GA4_COMMON_MAP = {
-  'currency': 'cu',
-  'transaction_id': 'ti',
-  'affiliation': 'ta',
-  'value': 'tr',
-  'shipping': 'ts',
-  'tax': 'tt',
-  'campaign_id': 'ci',
-  'campaign_name': 'cn',
-  'campaign_source': 'cs',
-  'campaign_medium': 'cm',
-  'campaign_keyword': 'ck',
-  'campaign_content': 'cc',
-  'campaign': 'cn',
-  'source': 'cs',
-  'medium': 'cm',
-  'gclid': 'gclid',
-  'dclid': 'dclid'
-};
-
-/**
- * Map between items schema property names and pr[n] field names
- */
-const ITEMS_TO_PR_MAP = {
-  'item_id': 'ID',
-  'item_name': 'Name',
-  'item_brand': 'Brand',
-  'item_category': 'Category',
-  'item_category2': 'Category2',
-  'item_category3': 'Category3',
-  'item_category4': 'Category4',
-  'item_category5': 'Category5',
-  'item_variant': 'Variant',
-  'price': 'Price',
-  'quantity': 'Quantity',
-  'coupon': 'Coupon Code',
-  'index': ['Position', 'List Position'],
-  'discount': 'Discount',
-  'affiliation': 'Affiliation',
-  'item_list_name': 'List Name',
-  'item_list_id': 'List ID',
-  'promotion_id': 'promotion_id',
-  'promotion_name': 'promotion_name',
-  'creative_name': 'creative_name',
-  'creative_slot': 'creative_slot'
-};
 
 // ===== Initialization =====
 
@@ -96,6 +51,15 @@ export function getTraceNodeDataMap() {
 }
 
 // ===== Public Functions =====
+
+/**
+ * Refresh detail panel with current schema (called when schema changes)
+ */
+export function refreshDetailPanel() {
+  if (selectedRequest) {
+    showDetailPanel(selectedRequest);
+  }
+}
 
 /**
  * Get schema match info for an event
@@ -150,10 +114,16 @@ export function selectRequest(request, row) {
  * Hide detail panel
  */
 export function hideDetailPanel() {
-  _elements.detailPanel.classList.remove('visible');
+  _elements.detailPanel.classList.remove('visible', 'expanded');
   _elements.panelResizer.classList.remove('visible');
   selectedRequest = null;
   document.querySelectorAll('.request-table tbody tr').forEach(r => r.classList.remove('selected'));
+
+  // Restore request list from compact mode
+  const requestListContainer = document.querySelector('.request-list-container');
+  if (requestListContainer) {
+    requestListContainer.classList.remove('compact');
+  }
 }
 
 // ===== Detail Panel Rendering =====
@@ -164,8 +134,14 @@ export function hideDetailPanel() {
 function showDetailPanel(request) {
   const currentSchema = _getCurrentSchema();
   const parsed = request.parsed;
-  _elements.detailPanel.classList.add('visible');
+  _elements.detailPanel.classList.add('visible', 'expanded');
   _elements.panelResizer.classList.add('visible');
+
+  // Switch request list to compact mode
+  const requestListContainer = document.querySelector('.request-list-container');
+  if (requestListContainer) {
+    requestListContainer.classList.add('compact');
+  }
 
   _elements.detailTitle.textContent = parsed.requestType || 'Request Details';
 
@@ -303,32 +279,6 @@ function showDetailPanel(request) {
   setupEventTabHandlers();
 }
 
-// ===== Schema Comparison =====
-
-/**
- * Find actual value for a schema parameter
- */
-function findActualParamValue(schemaParamName, eventParams, commonParams) {
-  // First check in event params
-  if (eventParams[schemaParamName] !== undefined) {
-    const val = eventParams[schemaParamName];
-    return { value: val.value !== undefined ? val.value : val, source: 'event' };
-  }
-
-  // Check with GA4 common key mapping
-  const ga4Key = SCHEMA_TO_GA4_COMMON_MAP[schemaParamName];
-  if (ga4Key && commonParams[ga4Key] !== undefined) {
-    return { value: commonParams[ga4Key], source: 'common' };
-  }
-
-  // Check if schema param name exists directly in common
-  if (commonParams[schemaParamName] !== undefined) {
-    return { value: commonParams[schemaParamName], source: 'common' };
-  }
-
-  return null;
-}
-
 /**
  * Render raw parameters when no schema is available
  */
@@ -390,7 +340,7 @@ function renderSchemaTabsHTML(event, eventSchema, products = {}, ga4Common = {})
 
   let html = `
     <div class="schema-tabs-container" data-tabs-id="${uniqueId}" data-event-name="${eventName}">
-      <div class="schema-tabs-title">Schema: ${eventSchema.tagName}</div>
+      <div class="schema-tabs-title">Schema: ${eventSchema.tagName || (eventSchema.tagNames && eventSchema.tagNames.join(', ')) || eventSchema.eventName}</div>
       <div class="schema-tabs-header">
         <button class="schema-tab-btn active" data-schema-tab="common" data-tabs-id="${uniqueId}">
           공통변수 <span class="tab-count ${commonAdjusted.hasErrors ? 'has-missing' : ''}">${commonAdjusted.collected}/${commonAdjusted.total}</span>
@@ -421,175 +371,6 @@ function renderSchemaTabsHTML(event, eventSchema, products = {}, ga4Common = {})
     </div>`;
 
   return html;
-}
-
-// ===== Analysis Functions =====
-
-/**
- * Get adjusted counts for display
- */
-function getAdjustedCounts(results) {
-  let collected = 0;
-  let total = 0;
-  let errors = 0;
-
-  results.params.forEach(p => {
-    if (p.paramStatus === 'excluded') {
-      return;
-    }
-    total++;
-    if (p.status === 'present') {
-      collected++;
-    } else if (p.paramStatus !== 'optional') {
-      errors++;
-    }
-  });
-
-  return { collected, total, hasErrors: errors > 0 };
-}
-
-/**
- * Get adjusted counts for items
- */
-function getAdjustedItemsCounts(itemsResults) {
-  if (!itemsResults.products || itemsResults.products.length === 0) {
-    return { collected: 0, total: itemsResults.schema?.length || 0, hasErrors: itemsResults.schema?.length > 0 };
-  }
-
-  let collected = 0;
-  let total = 0;
-  let errors = 0;
-
-  itemsResults.products.forEach(product => {
-    product.props.forEach(p => {
-      if (p.paramStatus === 'excluded') {
-        return;
-      }
-      total++;
-      if (p.status === 'present') {
-        collected++;
-      } else if (p.paramStatus !== 'optional') {
-        errors++;
-      }
-    });
-  });
-
-  return { collected, total, hasErrors: errors > 0 };
-}
-
-/**
- * Analyze parameters against schema
- */
-function analyzeParams(schemaParams, actualParams, ga4Common, excludeFromExtra = new Set(), paramSettings = {}) {
-  const params = [];
-  let collected = 0;
-  const extra = [];
-
-  schemaParams.forEach(sp => {
-    const found = findActualParamValue(sp.name, actualParams, ga4Common);
-    const savedStatus = paramSettings[sp.name]?.status || null;
-
-    if (found && found.value !== null && found.value !== undefined && found.value !== '') {
-      params.push({
-        name: sp.name,
-        value: found.value,
-        expected: sp.value,
-        status: 'present',
-        paramStatus: savedStatus,
-        variableTrace: sp.variableTrace || null
-      });
-      collected++;
-    } else {
-      params.push({
-        name: sp.name,
-        value: '',
-        expected: sp.value,
-        status: 'missing',
-        paramStatus: savedStatus,
-        variableTrace: sp.variableTrace || null
-      });
-    }
-  });
-
-  // Find extra params not in schema
-  const schemaNames = new Set(schemaParams.map(p => p.name));
-  Object.keys(actualParams).forEach(key => {
-    if (!schemaNames.has(key) && !excludeFromExtra.has(key)) {
-      const val = actualParams[key];
-      extra.push({ name: key, value: val.value !== undefined ? val.value : val });
-    }
-  });
-
-  return { params, collected, total: schemaParams.length, extra };
-}
-
-/**
- * Analyze items against schema
- */
-function analyzeItems(itemsSchema, products, paramSettings = {}) {
-  const productEntries = Object.entries(products);
-  let collected = 0;
-  let total = 0;
-
-  if (!itemsSchema || itemsSchema.length === 0) {
-    return { collected: 0, total: 0, products: [], schema: [] };
-  }
-
-  // Normalize schema to always have objects with name property
-  const normalizedSchema = itemsSchema.map(item => {
-    if (typeof item === 'string') {
-      return { name: item, source: null, sourceDescription: null, variableTrace: null };
-    }
-    return item;
-  });
-
-  const analyzedProducts = productEntries.map(([idx, product]) => {
-    const props = [];
-    let productCollected = 0;
-
-    normalizedSchema.forEach(schemaProp => {
-      const propName = schemaProp.name;
-      const foundValue = getProductFieldValue(product, propName);
-      const savedStatus = paramSettings[propName]?.status || null;
-
-      if (foundValue !== undefined && foundValue !== null && foundValue !== '') {
-        props.push({
-          name: propName,
-          value: foundValue,
-          status: 'present',
-          paramStatus: savedStatus,
-          source: schemaProp.source,
-          sourceDescription: schemaProp.sourceDescription,
-          variableTrace: schemaProp.variableTrace,
-          itemsVariable: schemaProp.itemsVariable
-        });
-        productCollected++;
-      } else {
-        props.push({
-          name: propName,
-          value: '',
-          status: 'missing',
-          paramStatus: savedStatus,
-          source: schemaProp.source,
-          sourceDescription: schemaProp.sourceDescription,
-          variableTrace: schemaProp.variableTrace,
-          itemsVariable: schemaProp.itemsVariable
-        });
-      }
-    });
-
-    collected += productCollected;
-    total += normalizedSchema.length;
-
-    return { idx, props, collected: productCollected, total: normalizedSchema.length };
-  });
-
-  // If no products captured but schema expects items
-  if (productEntries.length === 0 && normalizedSchema.length > 0) {
-    total = normalizedSchema.length;
-  }
-
-  return { collected, total, products: analyzedProducts, schema: normalizedSchema };
 }
 
 // ===== Rendering Functions =====
@@ -1052,30 +833,6 @@ function isUserScopeParam(name) {
   ];
   const lowerName = name.toLowerCase();
   return userScopePatterns.some(pattern => lowerName.includes(pattern));
-}
-
-/**
- * Get product field value using ITEMS_TO_PR_MAP
- */
-function getProductFieldValue(product, schemaProp) {
-  const mapping = ITEMS_TO_PR_MAP[schemaProp];
-
-  if (Array.isArray(mapping)) {
-    for (const fieldName of mapping) {
-      if (product[fieldName] !== undefined) {
-        return product[fieldName];
-      }
-    }
-  } else if (mapping && product[mapping] !== undefined) {
-    return product[mapping];
-  }
-
-  // Also check direct schema property name
-  if (product[schemaProp] !== undefined) {
-    return product[schemaProp];
-  }
-
-  return undefined;
 }
 
 /**

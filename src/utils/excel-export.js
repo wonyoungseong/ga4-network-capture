@@ -3,6 +3,14 @@
  * Exports GA4 requests to Excel with separate sheets per event type
  */
 
+import {
+  SCHEMA_PARAM_TO_GA4_KEY,
+  SCHEMA_ITEM_TO_DATA_KEY,
+  DATA_KEY_TO_SCHEMA_ITEM,
+  GA4_ECOMMERCE_KEY_TO_DISPLAY,
+  GA4_STANDARD_ITEM_FIELDS
+} from './ga4-constants.js';
+
 /**
  * Generate Excel file with event-based sheets
  * @param {Array} requests - Array of captured requests
@@ -103,15 +111,6 @@ function createOverviewSheet(eventGroups, schema) {
     });
   });
 
-  // Common parameter key to name mapping
-  const commonKeyToName = {
-    'cu': 'currency',
-    'ta': 'affiliation',
-    'tr': 'value',
-    'ts': 'shipping',
-    'tt': 'tax'
-  };
-
   // For each schema event
   schema.events.forEach(schemaEvent => {
     const eventName = schemaEvent.eventName;
@@ -132,8 +131,8 @@ function createOverviewSheet(eventGroups, schema) {
         if (captured.params.has(param.name)) {
           status = 'O';
         }
-        // Also check common params mapping
-        const commonKey = Object.keys(commonKeyToName).find(k => commonKeyToName[k] === param.name);
+        // Also check common params mapping (schema name -> GA4 key)
+        const commonKey = SCHEMA_PARAM_TO_GA4_KEY[param.name];
         if (commonKey && captured.commonParams[commonKey]) {
           status = 'O';
         }
@@ -150,8 +149,8 @@ function createOverviewSheet(eventGroups, schema) {
           if (captured.params.has(param.name)) {
             status = 'O';
           }
-          // Check common params by key
-          const commonKey = Object.keys(commonKeyToName).find(k => commonKeyToName[k] === param.name);
+          // Check common params by key (schema name -> GA4 key)
+          const commonKey = SCHEMA_PARAM_TO_GA4_KEY[param.name];
           if (commonKey && captured.commonParams[commonKey]) {
             status = 'O';
           }
@@ -206,24 +205,9 @@ function createRawDataSheet(requests) {
   const sortedParams = Array.from(allParams).sort();
   const sortedCommonKeys = Array.from(allCommonKeys).sort();
 
-  // Common key labels
-  const commonKeyLabels = {
-    'cid': 'client_id',
-    'sid': 'session_id',
-    'dl': 'page_location',
-    'dt': 'page_title',
-    'dr': 'page_referrer',
-    'cu': 'currency',
-    'ta': 'affiliation',
-    'tr': 'revenue',
-    'ts': 'shipping',
-    'tt': 'tax',
-    'tid': 'measurement_id'
-  };
-
   // Headers
   const baseHeaders = ['eventName', 'timestamp'];
-  const commonHeaders = sortedCommonKeys.map(k => commonKeyLabels[k] || k);
+  const commonHeaders = sortedCommonKeys.map(k => GA4_ECOMMERCE_KEY_TO_DISPLAY[k] || k);
   const paramHeaders = sortedParams.map(p => `ep.${p}`);
   const headers = [...baseHeaders, ...commonHeaders, ...paramHeaders];
 
@@ -326,9 +310,7 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
     events.forEach(({ parsed }) => {
       ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'].forEach(key => {
         if (parsed.common[key]) {
-          // Convert to readable name for display
-          const names = { 'cu': 'currency', 'ta': 'transaction_affiliation', 'tr': 'transaction_revenue', 'ts': 'transaction_shipping', 'tt': 'transaction_tax', 'tcc': 'coupon_code' };
-          actualParams.add(names[key] || key);
+          actualParams.add(GA4_ECOMMERCE_KEY_TO_DISPLAY[key] || key);
         }
       });
     });
@@ -408,27 +390,7 @@ function createSheetData(eventName, events, schemaParams, schemaItemsSchema = nu
  * Returns array of possible keys for properties that can have multiple mappings
  */
 function getItemKeyFromSchemaName(schemaName) {
-  const schemaToDataKey = {
-    'item_id': 'ID',
-    'item_name': 'Name',
-    'item_brand': 'Brand',
-    'item_category': 'Category',
-    'item_category2': 'Category2',
-    'item_category3': 'Category3',
-    'item_category4': 'Category4',
-    'item_category5': 'Category5',
-    'item_variant': 'Variant',
-    'price': 'Price',
-    'quantity': 'Quantity',
-    'coupon': 'Coupon Code',
-    'discount': 'Discount',
-    'index': ['Position', 'List Position'],  // ps -> Position, lp -> List Position
-    'affiliation': 'Affiliation',
-    'item_list_name': 'List Name',
-    'item_list_id': 'List ID',
-    'location_id': 'Location ID'
-  };
-  return schemaToDataKey[schemaName] || schemaName;
+  return SCHEMA_ITEM_TO_DATA_KEY[schemaName] || schemaName;
 }
 
 /**
@@ -447,25 +409,6 @@ function getProductFieldValueForExcel(product, keyOrKeys) {
 }
 
 /**
- * Schema name to GA4 common parameter key mapping
- * Used to find actual data when schema uses human-readable names
- */
-const SCHEMA_TO_GA4_COMMON_MAP = {
-  'currency': 'cu',
-  'transaction_id': 'ti',
-  'affiliation': 'ta',
-  'transaction_affiliation': 'ta',
-  'value': 'tr',
-  'transaction_revenue': 'tr',
-  'shipping': 'ts',
-  'transaction_shipping': 'ts',
-  'tax': 'tt',
-  'transaction_tax': 'tt',
-  'coupon': 'tcc',
-  'coupon_code': 'tcc'
-};
-
-/**
  * Get parameter value with schema-to-GA4 mapping support
  * Checks event params first, then common params with mapping
  * @param {string} paramName - Schema parameter name
@@ -481,7 +424,7 @@ function getParamValueWithMapping(paramName, eventParams, commonParams) {
   }
 
   // 2. Check GA4 common mapping (schema name -> GA4 key)
-  const ga4Key = SCHEMA_TO_GA4_COMMON_MAP[paramName];
+  const ga4Key = SCHEMA_PARAM_TO_GA4_KEY[paramName];
   if (ga4Key && commonParams && commonParams[ga4Key]) {
     return commonParams[ga4Key];
   }
@@ -494,56 +437,13 @@ function getParamValueWithMapping(paramName, eventParams, commonParams) {
   return '';  // Not found
 }
 
-/**
- * GA4 item property to standard name mapping
- * Handles both abbreviated keys (id, nm, ca) and full names (ID, Name, Category)
- */
-const ITEM_PROP_NAMES = {
-  // Abbreviated keys (from non-compressed format)
-  'id': 'item_id',
-  'nm': 'item_name',
-  'br': 'item_brand',
-  'ca': 'item_category',
-  'ca2': 'item_category2',
-  'ca3': 'item_category3',
-  'ca4': 'item_category4',
-  'ca5': 'item_category5',
-  'va': 'item_variant',
-  'pr': 'price',
-  'qt': 'quantity',
-  'cp': 'coupon',
-  'ds': 'discount',
-  'af': 'affiliation',
-  'lo': 'item_list_name',
-  'li': 'item_list_id',
-  'lp': 'index',
-  'ln': 'location_id',
-  // Full names (from compressed format parsing)
-  'ID': 'item_id',
-  'Name': 'item_name',
-  'Brand': 'item_brand',
-  'Category': 'item_category',
-  'Category2': 'item_category2',
-  'Category3': 'item_category3',
-  'Category4': 'item_category4',
-  'Category5': 'item_category5',
-  'Variant': 'item_variant',
-  'Price': 'price',
-  'Quantity': 'quantity',
-  'Coupon Code': 'coupon',
-  'Discount': 'discount',
-  'Affiliation': 'affiliation',
-  'List Name': 'item_list_name',
-  'List ID': 'item_list_id',
-  'List Position': 'index',
-  'Position': 'position'
-};
+// ITEM_PROP_NAMES replaced by DATA_KEY_TO_SCHEMA_ITEM from ga4-constants.js
 
 /**
  * Get readable item property name
  */
 function getItemPropName(abbrev) {
-  return ITEM_PROP_NAMES[abbrev] || abbrev;
+  return DATA_KEY_TO_SCHEMA_ITEM[abbrev] || abbrev;
 }
 
 /**
@@ -554,18 +454,13 @@ function collectItemProperties(events) {
   const propertiesMap = new Map(); // standardName -> originalKey
 
   // Standard GA4 item properties in preferred order
-  const standardOrder = [
-    'item_id', 'item_name', 'item_brand', 'item_category',
-    'item_category2', 'item_category3', 'item_category4', 'item_category5',
-    'item_variant', 'price', 'quantity', 'coupon', 'discount',
-    'affiliation', 'item_list_name', 'item_list_id', 'index', 'position'
-  ];
+  const standardOrder = [...GA4_STANDARD_ITEM_FIELDS, 'position'];
 
   events.forEach(({ parsed }) => {
     const products = parsed.products || {};
     Object.values(products).forEach(product => {
       Object.keys(product).forEach(key => {
-        const standardName = ITEM_PROP_NAMES[key] || key;
+        const standardName = DATA_KEY_TO_SCHEMA_ITEM[key] || key;
         if (!propertiesMap.has(standardName)) {
           propertiesMap.set(standardName, key);
         }
@@ -1062,8 +957,7 @@ function createSheetDataWithVisitId(eventName, events, schemaParams, schemaItems
     events.forEach(({ parsed }) => {
       ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'].forEach(key => {
         if (parsed.common[key]) {
-          const names = { 'cu': 'currency', 'ta': 'transaction_affiliation', 'tr': 'transaction_revenue', 'ts': 'transaction_shipping', 'tt': 'transaction_tax', 'tcc': 'coupon_code' };
-          actualParams.add(names[key] || key);
+          actualParams.add(GA4_ECOMMERCE_KEY_TO_DISPLAY[key] || key);
         }
       });
     });
@@ -1221,15 +1115,7 @@ export function buildEventColumnsForQA(events) {
     const common = event.common || {};
     ['cu', 'ta', 'tr', 'ts', 'tt', 'tcc'].forEach(key => {
       if (common[key]) {
-        const names = {
-          'cu': 'currency',
-          'ta': 'transaction_affiliation',
-          'tr': 'transaction_revenue',
-          'ts': 'transaction_shipping',
-          'tt': 'transaction_tax',
-          'tcc': 'coupon_code'
-        };
-        paramSet.add(names[key] || key);
+        paramSet.add(GA4_ECOMMERCE_KEY_TO_DISPLAY[key] || key);
       }
     });
   });
@@ -1362,10 +1248,12 @@ export function generateCombinedQAExcelColumns(paramColumns, itemProperties, max
   return columns;
 }
 
-// Export constants and utility functions for qa-export.js
+// Re-export constants from ga4-constants.js for backward compatibility
+export { SCHEMA_PARAM_TO_GA4_KEY as SCHEMA_TO_GA4_COMMON_MAP };
+export { DATA_KEY_TO_SCHEMA_ITEM as ITEM_PROP_NAMES };
+
+// Export utility functions for qa-export.js
 export {
-  SCHEMA_TO_GA4_COMMON_MAP,
-  ITEM_PROP_NAMES,
   getItemKeyFromSchemaName,
   getProductFieldValueForExcel,
   collectItemProperties,

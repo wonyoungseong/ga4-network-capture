@@ -33,13 +33,16 @@ import { initUIUtils, showToast, showConfirmDialog, copyToClipboard, showCopyMod
 import { initVariableCodePopup } from './modules/variable-popup.js';
 import { initFunnel, ECOMMERCE_EVENTS, loadFunnelConfig, getFunnelEventNames, trackItemsFromRequest, clearItemTracker, renderCurrentFunnelView, generateFunnelFromSchema } from './modules/item-funnel.js';
 import { initConsistency, loadConsistencyConfig, clearConsistencyTracker, trackParamConsistency, renderConsistencyView } from './modules/consistency.js';
+import { initPromoFunnel, trackPromosFromRequest, clearPromoTracker, renderCurrentPromoView, loadPromoFunnelConfig } from './modules/promo-funnel.js';
 import { initRecording, captureEventDuringRecording, updateRecordingListCount } from './modules/recording.js';
-import { initDetailPanel, selectRequest, hideDetailPanel, getSchemaMatchInfo, compareEventWithSchema, getTraceNodeDataMap } from './modules/detail-panel.js';
+import { initDetailPanel, selectRequest, hideDetailPanel, refreshDetailPanel, getSchemaMatchInfo, compareEventWithSchema, getTraceNodeDataMap } from './modules/detail-panel.js';
 import { initSchemaTab, loadSavedSchema } from './modules/schema-tab.js';
 
 // ===== Core State =====
 let requests = [];
 let eventTypes = new Set();
+let measurementIds = new Set();
+let savedMeasurementFilter = ''; // Persisted measurement ID filter
 let currentSchema = null;
 let currentParamSettings = {}; // { _common: {...}, _items: {...}, eventName: {...} }
 
@@ -57,6 +60,7 @@ const elements = {
   tabCapture: document.getElementById('tab-capture'),
   tabSchema: document.getElementById('tab-schema'),
   tabFunnel: document.getElementById('tab-funnel'),
+  tabPromoFunnel: document.getElementById('tab-promo-funnel'),
   schemaIndicator: document.getElementById('schema-indicator'),
 
   // Capture tab elements
@@ -69,6 +73,8 @@ const elements = {
   panelResizer: document.getElementById('panel-resizer'),
   filterInput: document.getElementById('filter-input'),
   filterEvent: document.getElementById('filter-event'),
+  filterMeasurement: document.getElementById('filter-measurement'),
+  btnSaveMidFilter: document.getElementById('btn-save-mid-filter'),
   autoScroll: document.getElementById('auto-scroll'),
   btnClear: document.getElementById('btn-clear'),
   btnExport: document.getElementById('btn-export'),
@@ -78,7 +84,6 @@ const elements = {
   exportMenu: document.getElementById('export-menu'),
   btnExportExcelImages: document.getElementById('btn-export-excel-images'),
   btnExportZip: document.getElementById('btn-export-zip'),
-
   // Screenshot modal elements
   screenshotModal: document.getElementById('screenshot-modal'),
   screenshotModalTitle: document.getElementById('screenshot-modal-title'),
@@ -135,6 +140,40 @@ const elements = {
   btnAddStep: document.getElementById('btn-add-step'),
   btnResetFunnel: document.getElementById('btn-reset-funnel'),
   btnSaveFunnel: document.getElementById('btn-save-funnel'),
+
+  // Promo Funnel tab elements
+  promoTabBtns: document.querySelectorAll('.promo-tab-btn'),
+  promoFunnelStats: document.getElementById('promo-funnel-stats'),
+  btnPromoFunnelSettings: document.getElementById('btn-promo-funnel-settings'),
+
+  // Promo Funnel sub-tabs
+  promoTabFlow: document.getElementById('promo-tab-flow'),
+  promoTabItems: document.getElementById('promo-tab-items'),
+  promoTabDiff: document.getElementById('promo-tab-diff'),
+
+  // Promo Funnel flow view
+  promoFlowEmpty: document.getElementById('promo-flow-empty'),
+  promoFlowContent: document.getElementById('promo-flow-content'),
+  promoMatrixHead: document.getElementById('promo-matrix-head'),
+  promoMatrixBody: document.getElementById('promo-matrix-body'),
+
+  // Promo Funnel items view
+  promoItemsEmpty: document.getElementById('promo-items-empty'),
+  promoItemsContent: document.getElementById('promo-items-content'),
+
+  // Promo Funnel diff view
+  promoDiffSearch: document.getElementById('promo-diff-search'),
+  promoDiffSelect: document.getElementById('promo-diff-select'),
+  promoDiffEmpty: document.getElementById('promo-diff-empty'),
+  promoDiffContent: document.getElementById('promo-diff-content'),
+
+  // Promo Funnel settings modal
+  promoFunnelSettingsModal: document.getElementById('promo-funnel-settings-modal'),
+  promoFunnelSettingsClose: document.getElementById('promo-funnel-settings-close'),
+  promoFunnelStepsList: document.getElementById('promo-funnel-steps-list'),
+  btnPromoAddStep: document.getElementById('btn-promo-add-step'),
+  btnPromoResetFunnel: document.getElementById('btn-promo-reset-funnel'),
+  btnPromoSaveFunnel: document.getElementById('btn-promo-save-funnel'),
 
   // Recording elements
   btnRecordStart: document.getElementById('btn-record-start'),
@@ -218,6 +257,26 @@ const elements = {
   historyEventFilter: document.getElementById('history-event-filter'),
   historyFilterCount: document.getElementById('history-filter-count'),
 
+  // Share elements
+  btnQaShare: document.getElementById('btn-qa-share'),
+  btnShareSelected: document.getElementById('btn-share-selected'),
+  uploadProgressModal: document.getElementById('upload-progress-modal'),
+  uploadProgressFill: document.getElementById('upload-progress-fill'),
+  uploadProgressText: document.getElementById('upload-progress-text'),
+  shareUrlModal: document.getElementById('share-url-modal'),
+  shareUrlClose: document.getElementById('share-url-close'),
+  shareUrlInput: document.getElementById('share-url-input'),
+  btnCopyShareUrl: document.getElementById('btn-copy-share-url'),
+  btnOpenShareUrl: document.getElementById('btn-open-share-url'),
+  btnCloseShareModal: document.getElementById('btn-close-share-modal'),
+  shareConfigModal: document.getElementById('share-config-modal'),
+  shareConfigClose: document.getElementById('share-config-close'),
+  shareServerUrl: document.getElementById('share-server-url'),
+  shareApiKey: document.getElementById('share-api-key'),
+  btnShareConfigCancel: document.getElementById('btn-share-config-cancel'),
+  btnShareConfigSave: document.getElementById('btn-share-config-save'),
+  btnShareConfig: document.getElementById('btn-share-config'),
+
   // Confirm dialog modal
   confirmDialogModal: document.getElementById('confirm-dialog-modal'),
   confirmDialogTitle: document.getElementById('confirm-dialog-title'),
@@ -299,7 +358,7 @@ async function init() {
     },
     setCurrentSchema: (schema) => { currentSchema = schema; },
     getCurrentSchema: () => currentSchema,
-    onSchemaChange: () => renderRequests()
+    onSchemaChange: () => { renderRequests(); refreshDetailPanel(); }
   });
 
   // Initialize modules with DI
@@ -361,6 +420,33 @@ async function init() {
     getRequests: () => requests
   });
 
+  initPromoFunnel({
+    elements: {
+      promoTabBtns: elements.promoTabBtns,
+      promoFunnelStats: elements.promoFunnelStats,
+      btnPromoFunnelSettings: elements.btnPromoFunnelSettings,
+      promoTabFlow: elements.promoTabFlow,
+      promoTabItems: elements.promoTabItems,
+      promoTabDiff: elements.promoTabDiff,
+      promoFlowEmpty: elements.promoFlowEmpty,
+      promoFlowContent: elements.promoFlowContent,
+      promoMatrixHead: elements.promoMatrixHead,
+      promoMatrixBody: elements.promoMatrixBody,
+      promoItemsEmpty: elements.promoItemsEmpty,
+      promoItemsContent: elements.promoItemsContent,
+      promoDiffSearch: elements.promoDiffSearch,
+      promoDiffSelect: elements.promoDiffSelect,
+      promoDiffEmpty: elements.promoDiffEmpty,
+      promoDiffContent: elements.promoDiffContent,
+      promoFunnelSettingsModal: elements.promoFunnelSettingsModal,
+      promoFunnelSettingsClose: elements.promoFunnelSettingsClose,
+      promoFunnelStepsList: elements.promoFunnelStepsList,
+      btnPromoAddStep: elements.btnPromoAddStep,
+      btnPromoResetFunnel: elements.btnPromoResetFunnel,
+      btnPromoSaveFunnel: elements.btnPromoSaveFunnel
+    }
+  });
+
   await initRecording({
     elements: {
       btnRecordStart: elements.btnRecordStart,
@@ -403,7 +489,26 @@ async function init() {
       videoPlayerMeta: elements.videoPlayerMeta,
       btnVideoFolder: elements.btnVideoFolder,
       btnVideoEdit: elements.btnVideoEdit,
-      btnVideoExport: elements.btnVideoExport
+      btnVideoExport: elements.btnVideoExport,
+      // Share elements
+      btnQaShare: elements.btnQaShare,
+      btnShareSelected: elements.btnShareSelected,
+      uploadProgressModal: elements.uploadProgressModal,
+      uploadProgressFill: elements.uploadProgressFill,
+      uploadProgressText: elements.uploadProgressText,
+      shareUrlModal: elements.shareUrlModal,
+      shareUrlClose: elements.shareUrlClose,
+      shareUrlInput: elements.shareUrlInput,
+      btnCopyShareUrl: elements.btnCopyShareUrl,
+      btnOpenShareUrl: elements.btnOpenShareUrl,
+      btnCloseShareModal: elements.btnCloseShareModal,
+      shareConfigModal: elements.shareConfigModal,
+      shareConfigClose: elements.shareConfigClose,
+      shareServerUrl: elements.shareServerUrl,
+      shareApiKey: elements.shareApiKey,
+      btnShareConfigCancel: elements.btnShareConfigCancel,
+      btnShareConfigSave: elements.btnShareConfigSave,
+      btnShareConfig: elements.btnShareConfig
     },
     getRequests: () => requests,
     getCurrentSchema: () => currentSchema
@@ -417,6 +522,14 @@ async function init() {
     console.error('[GA4 Capture] Failed to initialize screenshot database:', error);
   }
 
+  // Load saved measurement ID filter
+  savedMeasurementFilter = await loadMeasurementFilter();
+  if (savedMeasurementFilter) {
+    elements.filterMeasurement.innerHTML = `<option value="">All MIDs</option><option value="${savedMeasurementFilter}" selected>${savedMeasurementFilter}</option>`;
+    elements.filterMeasurement.value = savedMeasurementFilter;
+  }
+  updateSaveMidButtonState();
+
   // Load saved schema
   await loadSavedSchema();
 
@@ -425,6 +538,9 @@ async function init() {
 
   // Load saved funnel config
   loadFunnelConfig();
+
+  // Load saved promo funnel config
+  loadPromoFunnelConfig();
 
   // Load saved consistency config
   loadConsistencyConfig();
@@ -458,6 +574,7 @@ async function loadParamSettings() {
 function setupPanelResizer() {
   const resizer = elements.panelResizer;
   const detailPanel = elements.detailPanel;
+  const requestListContainer = document.querySelector('.request-list-container');
 
   if (!resizer || !detailPanel) return;
 
@@ -468,7 +585,12 @@ function setupPanelResizer() {
   resizer.addEventListener('mousedown', (e) => {
     isResizing = true;
     startX = e.clientX;
-    startWidth = detailPanel.offsetWidth;
+    // In compact mode, resize the request list; otherwise resize detail panel
+    if (requestListContainer && requestListContainer.classList.contains('compact')) {
+      startWidth = requestListContainer.offsetWidth;
+    } else {
+      startWidth = detailPanel.offsetWidth;
+    }
 
     resizer.classList.add('resizing');
     document.body.classList.add('resizing');
@@ -479,11 +601,17 @@ function setupPanelResizer() {
   document.addEventListener('mousemove', (e) => {
     if (!isResizing) return;
 
-    // Calculate new width (dragging left increases width, right decreases)
-    const diff = startX - e.clientX;
-    const newWidth = Math.max(250, Math.min(startWidth + diff, window.innerWidth * 0.7));
-
-    detailPanel.style.width = newWidth + 'px';
+    if (requestListContainer && requestListContainer.classList.contains('compact')) {
+      // Compact mode: drag right increases request list width
+      const diff = e.clientX - startX;
+      const newWidth = Math.max(120, Math.min(startWidth + diff, window.innerWidth * 0.5));
+      requestListContainer.style.width = newWidth + 'px';
+    } else {
+      // Normal mode: drag left increases detail panel width
+      const diff = startX - e.clientX;
+      const newWidth = Math.max(250, Math.min(startWidth + diff, window.innerWidth * 0.7));
+      detailPanel.style.width = newWidth + 'px';
+    }
   });
 
   document.addEventListener('mouseup', () => {
@@ -522,11 +650,17 @@ function switchTab(tabId) {
   elements.tabCapture.classList.toggle('active', tabId === 'capture');
   elements.tabSchema.classList.toggle('active', tabId === 'schema');
   elements.tabFunnel.classList.toggle('active', tabId === 'funnel');
+  elements.tabPromoFunnel.classList.toggle('active', tabId === 'promo-funnel');
   elements.tabConsistency.classList.toggle('active', tabId === 'consistency');
 
   // Re-render funnel view when switching to funnel tab
   if (tabId === 'funnel') {
     renderCurrentFunnelView();
+  }
+
+  // Re-render promo funnel view when switching to promo funnel tab
+  if (tabId === 'promo-funnel') {
+    renderCurrentPromoView();
   }
 
   // Re-render consistency view when switching to consistency tab
@@ -563,6 +697,7 @@ function setupExportDropdown() {
     elements.exportMenu.classList.remove('visible');
     await exportAsZipFile();
   });
+
 }
 
 // ===== Screenshot Modal =====
@@ -750,8 +885,9 @@ function receive_message(message) {
 
       case 'ALL_REQUESTS':
         requests = message.requests || [];
-        // Parse and track items for all requests
+        // Parse and track items/promos for all requests
         clearItemTracker();
+        clearPromoTracker();
         clearConsistencyTracker();
         isBatchProcessing = true;
         requests.forEach(request => {
@@ -759,6 +895,7 @@ function receive_message(message) {
             request.parsed = parseGA4Request(request.url, request.postData);
           }
           trackItemsFromRequest(request);
+          trackPromosFromRequest(request);
           trackParamConsistency(request);
         });
         isBatchProcessing = false;
@@ -799,6 +936,7 @@ function setupEventListeners() {
   elements.btnClear.addEventListener('click', async () => {
     requests = [];
     eventTypes.clear();
+    measurementIds.clear();
 
     // Clear visits and revoke blob URLs
     visits.forEach(visit => {
@@ -819,17 +957,24 @@ function setupEventListeners() {
     // Clear item tracker for funnel tab
     clearItemTracker();
 
+    // Clear promo tracker for promo funnel tab
+    clearPromoTracker();
+
     // Clear consistency tracker
     clearConsistencyTracker();
 
-    // Clear diff search field
+    // Clear diff search fields
     if (elements.diffItemSearch) {
       elements.diffItemSearch.value = '';
+    }
+    if (elements.promoDiffSearch) {
+      elements.promoDiffSearch.value = '';
     }
 
     renderRequests();
     hideDetailPanel();
     updateEventFilter();
+    updateMeasurementIdFilter();
 
     // Update funnel view if it's the active tab
     if (elements.tabFunnel.classList.contains('active')) {
@@ -855,6 +1000,22 @@ function setupEventListeners() {
 
   // Event filter
   elements.filterEvent.addEventListener('change', renderRequests);
+
+  // Measurement ID filter (filter only, no save)
+  elements.filterMeasurement.addEventListener('change', renderRequests);
+
+  // Save MID filter button
+  elements.btnSaveMidFilter.addEventListener('click', () => {
+    const mid = elements.filterMeasurement.value;
+    savedMeasurementFilter = mid;
+    saveMeasurementFilter(mid);
+    if (mid) {
+      showToast(`${mid} 필터가 저장되었습니다.`, 'success');
+    } else {
+      showToast('MID 필터 저장이 해제되었습니다.', 'info');
+    }
+    updateSaveMidButtonState();
+  });
 }
 
 // ===== Request Handling =====
@@ -872,8 +1033,17 @@ function addRequest(request) {
   });
   updateEventFilter();
 
+  // Track measurement IDs
+  if (request.parsed.measurementId) {
+    measurementIds.add(request.parsed.measurementId);
+  }
+  updateMeasurementIdFilter();
+
   // Track items for funnel
   trackItemsFromRequest(request);
+
+  // Track promotions for promo funnel
+  trackPromosFromRequest(request);
 
   // Track parameter consistency
   trackParamConsistency(request);
@@ -898,6 +1068,11 @@ function addRequest(request) {
   // Update funnel view if it's the active tab
   if (elements.tabFunnel.classList.contains('active')) {
     renderCurrentFunnelView();
+  }
+
+  // Update promo funnel view if it's the active tab
+  if (elements.tabPromoFunnel.classList.contains('active')) {
+    renderCurrentPromoView();
   }
 }
 
@@ -1019,9 +1194,15 @@ function renderRequests() {
 function shouldShowRequest(request) {
   const filterText = elements.filterInput.value.toLowerCase();
   const filterEvent = elements.filterEvent.value;
+  const filterMeasurement = elements.filterMeasurement.value;
 
   if (!request.parsed) {
     request.parsed = parseGA4Request(request.url, request.postData);
+  }
+
+  // Measurement ID filter
+  if (filterMeasurement) {
+    if (request.parsed.measurementId !== filterMeasurement) return false;
   }
 
   // Event type filter
@@ -1112,8 +1293,8 @@ function createRequestRow(request, index) {
       <span class="status-badge status-${statusClass}" title="${request.error || ''}">${statusText}</span>
     </td>
     <td class="col-time">${time}</td>
-    <td class="col-event">
-      <span class="event-name event-${firstEventName.replace(/[^a-z0-9]/gi, '_')}">${eventNames || 'Unknown'}</span>
+    <td class="col-event" data-batch-events="${parsed.events.length > 1 ? escapeHtml(parsed.events.map(e => e.name).filter(Boolean).join(', ')) : ''}">
+      <span class="event-name-full event-${firstEventName.replace(/[^a-z0-9]/gi, '_')}">${eventNames || 'Unknown'}</span><span class="event-name-compact event-${firstEventName.replace(/[^a-z0-9]/gi, '_')}">${firstEventName || 'Unknown'}${parsed.events.length > 1 ? `<span class="batch-count">+${parsed.events.length - 1}</span>` : ''}</span>
     </td>
     <td class="col-schema">
       <span class="schema-badge ${schemaBadgeClass}">${schemaBadgeText}</span>
@@ -1154,6 +1335,70 @@ function updateEventFilter() {
   });
 
   elements.filterEvent.value = currentValue;
+}
+
+/**
+ * Update measurement ID filter dropdown
+ * Restores saved filter if available
+ */
+function updateMeasurementIdFilter() {
+  // Use saved filter if no current selection yet
+  const currentValue = elements.filterMeasurement.value || savedMeasurementFilter;
+  elements.filterMeasurement.innerHTML = '<option value="">All MIDs</option>';
+  Array.from(measurementIds).sort().forEach(mid => {
+    const option = document.createElement('option');
+    option.value = mid;
+    option.textContent = mid;
+    elements.filterMeasurement.appendChild(option);
+  });
+  // Restore saved filter if the MID exists in current options
+  if (currentValue && measurementIds.has(currentValue)) {
+    elements.filterMeasurement.value = currentValue;
+  } else {
+    elements.filterMeasurement.value = '';
+  }
+}
+
+/**
+ * Save measurement ID filter to chrome.storage.local
+ */
+function saveMeasurementFilter(mid) {
+  try {
+    chrome.storage.local.set({ ga4_measurement_filter: mid });
+  } catch (e) {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Load saved measurement ID filter from chrome.storage.local
+ */
+async function loadMeasurementFilter() {
+  try {
+    return new Promise((resolve) => {
+      chrome.storage.local.get('ga4_measurement_filter', (result) => {
+        resolve(result.ga4_measurement_filter || '');
+      });
+    });
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * Update save MID button state to reflect saved status
+ */
+function updateSaveMidButtonState() {
+  if (!elements.btnSaveMidFilter) return;
+  if (savedMeasurementFilter) {
+    elements.btnSaveMidFilter.textContent = `✓ ${savedMeasurementFilter}`;
+    elements.btnSaveMidFilter.title = `저장됨: ${savedMeasurementFilter} (클릭하여 현재 선택으로 변경)`;
+    elements.btnSaveMidFilter.classList.add('active');
+  } else {
+    elements.btnSaveMidFilter.textContent = 'MID 저장';
+    elements.btnSaveMidFilter.title = '현재 선택된 MID를 기본 필터로 저장';
+    elements.btnSaveMidFilter.classList.remove('active');
+  }
 }
 
 /**

@@ -4,6 +4,11 @@
  */
 
 import { escapeHtml, showToast } from './ui-utils.js';
+import {
+  ECOMMERCE_EVENTS as ECOMMERCE_EVENTS_CONST,
+  SCHEMA_ITEM_TO_DATA_KEY,
+  DEFAULT_ITEM_COMPARE_FIELDS
+} from '../../utils/ga4-constants.js';
 
 // ===== Constants =====
 
@@ -22,10 +27,7 @@ const DEFAULT_ECOMMERCE_STEPS = [
   { id: 'step_5', eventName: 'purchase', label: 'purchase', order: 5, splitBy: null }
 ];
 
-const ECOMMERCE_EVENTS = [
-  'select_item', 'view_item', 'add_to_cart', 'remove_from_cart',
-  'view_cart', 'begin_checkout', 'add_shipping_info', 'add_payment_info', 'purchase'
-];
+const ECOMMERCE_EVENTS = ECOMMERCE_EVENTS_CONST;
 
 // ===== Internal State =====
 
@@ -480,30 +482,10 @@ function updateDiffItemSelect() {
 }
 
 function getCompareFieldsFromSchema() {
-  const schemaToKeyMap = {
-    'item_id': 'ID', 'item_name': 'Name', 'item_brand': 'Brand',
-    'item_category': 'Category', 'item_category2': 'Category2', 'item_category3': 'Category3',
-    'item_category4': 'Category4', 'item_category5': 'Category5',
-    'item_variant': 'Variant', 'price': 'Price', 'quantity': 'Quantity',
-    'coupon': 'Coupon Code', 'index': 'Position', 'discount': 'Discount',
-    'affiliation': 'Affiliation', 'item_list_name': 'List Name', 'item_list_id': 'List ID',
-    'id': 'ID', 'name': 'Name', 'brand': 'Brand', 'category': 'Category', 'variant': 'Variant'
-  };
-
-  const defaultFields = [
-    { key: 'ID', label: 'item_id' },
-    { key: 'Name', label: 'item_name' },
-    { key: 'Brand', label: 'item_brand' },
-    { key: 'Category', label: 'item_category' },
-    { key: 'Price', label: 'price' },
-    { key: 'Quantity', label: 'quantity' },
-    { key: 'Variant', label: 'item_variant' }
-  ];
-
   const currentSchema = _getCurrentSchema();
   if (!currentSchema || !currentSchema.events) {
     console.log('[GA4 Capture] No schema loaded, using default item fields');
-    return { fields: defaultFields, source: 'default' };
+    return { fields: DEFAULT_ITEM_COMPARE_FIELDS, source: 'default' };
   }
 
   const schemaItemProps = new Set();
@@ -531,13 +513,15 @@ function getCompareFieldsFromSchema() {
 
   if (schemaItemProps.size === 0) {
     console.log('[GA4 Capture] No item properties in schema, using default fields');
-    return { fields: defaultFields, source: 'default' };
+    return { fields: DEFAULT_ITEM_COMPARE_FIELDS, source: 'default' };
   }
 
   const fields = [];
   schemaItemProps.forEach(prop => {
-    const key = schemaToKeyMap[prop] || prop;
-    fields.push({ key: key, label: prop });
+    const mapping = SCHEMA_ITEM_TO_DATA_KEY[prop];
+    // Use first key if mapping is an array (e.g. index -> ['Position', 'List Position'])
+    const key = Array.isArray(mapping) ? mapping[0] : (mapping || prop);
+    fields.push({ key, label: prop });
   });
 
   const orderPriority = ['item_id', 'id', 'item_name', 'name', 'item_brand', 'brand', 'item_category', 'category', 'price', 'quantity'];
