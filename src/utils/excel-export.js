@@ -10,6 +10,7 @@ import {
   GA4_ECOMMERCE_KEY_TO_DISPLAY,
   GA4_STANDARD_ITEM_FIELDS
 } from './ga4-constants.js';
+import { downloadBlob } from './file-utils.js';
 
 /**
  * Generate Excel file with event-based sheets
@@ -546,14 +547,7 @@ function getColumnWidths(headers) {
  * Download Excel file
  */
 export function downloadExcel(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  downloadBlob(blob, filename);
 }
 
 /**
@@ -876,14 +870,7 @@ export async function exportAsZip(requests, visits, screenshotMap, schema = null
   const excelFilename = generateExcelFilename(siteName, siteCountry);
   const filename = excelFilename.replace('.xlsx', '.zip');
 
-  const url = URL.createObjectURL(zipBlob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  downloadBlob(zipBlob, filename);
 }
 
 function generateExcelWithVisitId(requests, schema = null) {

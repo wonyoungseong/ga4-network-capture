@@ -10,6 +10,7 @@ import {
   generateQAExcelColumns,
   generateCombinedQAExcelColumns
 } from './excel-export.js';
+import { downloadBlob } from './file-utils.js';
 
 /**
  * Export QA report as ZIP package
@@ -424,19 +425,6 @@ async function generateMiniExcel(capturedEvents, issueEventIndex) {
   return await workbook.xlsx.writeBuffer();
 }
 
-/**
- * Download blob as file
- */
-function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
 
 /**
  * Escape HTML special characters

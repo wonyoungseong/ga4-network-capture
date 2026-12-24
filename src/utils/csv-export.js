@@ -2,6 +2,8 @@
  * CSV Export Utility
  */
 
+import { downloadBlob } from './file-utils.js';
+
 /**
  * Convert array of objects to CSV string
  */
@@ -52,17 +54,7 @@ function escapeCSV(value, delimiter) {
  */
 export function downloadCSV(csvContent, filename = 'ga4-data.csv') {
   const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  
-  URL.revokeObjectURL(url);
+  downloadBlob(blob, filename);
 }
 
 /**

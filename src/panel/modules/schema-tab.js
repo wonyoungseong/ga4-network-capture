@@ -3,7 +3,7 @@
  * Handles GTM schema upload, rendering, and management
  */
 
-import { parseGTMContainer } from '../../utils/gtm-parser.js';
+import { parseGTMContainer, applyPromotionFallback } from '../../utils/gtm-parser.js';
 import { SchemaStorage, readFileAsText, parseJSONSafely } from '../../utils/schema-storage.js';
 
 // DI dependencies
@@ -101,6 +101,16 @@ export async function loadSavedSchema() {
   try {
     const schema = await SchemaStorage.load();
     if (schema) {
+      // Migrate cached schemas: apply promotion fallback for events whose
+      // itemsSchema is empty because of the pass-through jsm pattern.
+      // Without this, users would have to re-upload the GTM JSON to pick up
+      // parser improvements shipped after the original upload.
+      const applied = applyPromotionFallback(schema.events);
+      if (applied > 0) {
+        await SchemaStorage.save(schema);
+        console.log(`[GA4 Capture] Promotion fallback applied to ${applied} cached event(s)`);
+      }
+
       _setCurrentSchema(schema);
       renderSchemaView(schema);
       updateSchemaIndicator(true);

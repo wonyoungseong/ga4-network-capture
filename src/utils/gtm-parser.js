@@ -3,7 +3,11 @@
  * Dynamically extracts GA4 event schemas from Google Tag Manager container exports
  */
 
-import { GA4_STANDARD_ITEM_FIELDS } from './ga4-constants.js';
+import {
+  GA4_STANDARD_ITEM_FIELDS,
+  PROMOTION_EVENTS,
+  GA4_STANDARD_PROMOTION_FIELDS
+} from './ga4-constants.js';
 
 // GTM Built-in Variables List
 const GTM_BUILTIN_VARIABLES = new Set([
@@ -93,6 +97,10 @@ export function parseGTMContainer(jsonData) {
       measurementId
     };
   });
+
+  // Apply promotion fallback for pass-through jsm patterns that yield empty
+  // itemsSchema (e.g. AIBC `JS - View Promotion DataLayer` returns dlVar as-is).
+  applyPromotionFallback(events);
 
   return {
     containerName: container.container?.name || jsonData.containerVersion?.name || 'Unknown',
@@ -895,6 +903,43 @@ export function getSchemaSummary(schema) {
       itemsPropertyCount: e.itemsSchema?.length || 0
     }))
   };
+}
+
+/**
+ * Apply promotion fallback in-place to an array of parsed events.
+ *
+ * For promotion-family events (view_promotion / select_promotion / etc.),
+ * when extractItemsSchema returned null or [] because the items jsm variable
+ * is a pass-through pattern (returns a dataLayer array as-is rather than
+ * constructing object literals), populate itemsSchema with the GA4 standard
+ * promotion fields so the items panel can still display expected fields.
+ *
+ * Idempotent: safe to call multiple times on the same events array.
+ * Used both at parse time (parseGTMContainer) and at load time (schema-tab.js)
+ * so existing cached schemas in chrome.storage upgrade without re-upload.
+ *
+ * @param {Array} events - Array of event schema objects (mutated in place)
+ * @returns {number} Number of events that received the fallback
+ */
+export function applyPromotionFallback(events) {
+  if (!Array.isArray(events)) return 0;
+
+  let applied = 0;
+  events.forEach(event => {
+    if (!event || !PROMOTION_EVENTS.includes(event.eventName)) return;
+    if (event.itemsSchema && event.itemsSchema.length > 0) return;
+
+    event.itemsSchema = GA4_STANDARD_PROMOTION_FIELDS.map(field => ({
+      name: field,
+      source: `promotion item[].${field}`,
+      sourceDescription: 'GA4 표준 promotion 필드 (fallback)',
+      variableTrace: null,
+      itemsVariable: null,
+      isFallback: true
+    }));
+    applied++;
+  });
+  return applied;
 }
 
 /**

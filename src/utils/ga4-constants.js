@@ -231,6 +231,16 @@ export const PROMOTION_EVENTS = [
 ];
 
 /**
+ * Standard GA4 promotion fields (item scope for view_promotion/select_promotion)
+ * Used as fallback schema when a GTM tag's items variable is a pass-through
+ * pattern (returns a dataLayer array as-is) and parseJSItemPropertyMappings
+ * cannot extract field mappings from object literal assignments.
+ */
+export const GA4_STANDARD_PROMOTION_FIELDS = [
+  'promotion_id', 'promotion_name', 'creative_name', 'creative_slot', 'location_id'
+];
+
+/**
  * Default promotion fields for consistency comparison (promo-funnel diff view)
  */
 export const DEFAULT_PROMO_COMPARE_FIELDS = [
