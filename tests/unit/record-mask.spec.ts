@@ -25,6 +25,7 @@ const SENSITIVE = {
   landline: '02-123-4567',
   landlinePlain: '0212345678',
   international: '+14155552671',
+  internationalPrefix: '00 1 415 555 2671',
   us: '(415) 555-2671',
   md5: 'd41d8cd98f00b204e9800998ecf8427e',
   sha256: 'E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855',
@@ -76,6 +77,14 @@ test('masks numbers that are phone numbers or IDs', () => {
   expect(second.params).toEqual({ a: MASKED });
 });
 
+test('masks this request\'s user ID of any length inside other values', () => {
+  const fields = (uid: string) => toRecords(request({ en: 'x', uid, dt: 'by ' + uid, 'ep.memo': 'member-' + uid, 'ep.n': '5', pr1: 'idSKU~nmfor ' + uid }), 'S1')[0];
+  for (const uid of ['7', 'ab1', '1234', '12345', 'Member99']) {
+    expect(fields(uid)).toMatchObject({ dt: MASKED, params: { memo: MASKED, n: 5 + '' }, items: [{ ID: 'SKU', Name: MASKED }] });
+  }
+  expect(fields('undefined').params.memo).toBe('member-undefined');
+});
+
 test('masks an ID written inside a longer value', () => {
   for (const value of ['user_id=abc', '{"userId":"abc"}', 'a|cid:77', enc('sid=abc', 2)]) expect(maskValue(value)).toBe(MASKED);
 });
@@ -90,12 +99,12 @@ test('sends only the allowed fields', () => {
 
 test('masks ID parameters by name and by this request\'s own ID values', () => {
   const [record] = toRecords(request({
-    en: 'login', 'ep.user_id': 'a', 'ep.userId': 'b', 'ep.ap_client_id': 'c', 'ep.cid': 'd', 'epn.sid': '5', 'ep.UID': 'e',
+    en: 'login', 'ep.user_id': 'a', 'ep.userId': 'b', 'ep.ap_client_id': 'c', 'ep.cid': 'd', 'epn.sid': '5', 'ep.UID': 'e', 'ep.loginuserid': 'f',
     'ep.memo': 'by MEMBER-7788', 'ep.other': enc('member-7788', 2), 'ep.session': '1700000099', 'ep.video_id': 'v1',
     'ep.a@b.co': 'x'
   }), 'S1');
   expect(record.params).toEqual({
-    user_id: MASKED, userId: MASKED, ap_client_id: MASKED, cid: MASKED, sid: MASKED, UID: MASKED,
+    user_id: MASKED, userId: MASKED, ap_client_id: MASKED, cid: MASKED, sid: MASKED, UID: MASKED, loginuserid: MASKED,
     memo: MASKED, other: MASKED, session: MASKED, video_id: 'v1', [MASKED]: 'x'
   });
 });

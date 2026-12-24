@@ -6,12 +6,13 @@ import { toRecords } from '../../utils/record-mask.js';
 
 const SERVER = 'http://127.0.0.1:8790';
 
-const tabId = chrome.devtools.inspectedWindow.tabId;
 const seen = new Set();
-const queue = [];  // one entry per request: its event records
+const queue = [];  // one entry per request: { events, session }
 let elements;
+let tabId;
 let startedAt = null;  // null while off
 let scenario = '';
+let session = 0;  // counts belong to the latest recording; older queued requests are still sent
 let connected = false;
 let flushing = false;
 let sentRequests = 0;
@@ -20,6 +21,7 @@ let failed = 0;
 
 export function initServerRecord(deps) {
   elements = deps;
+  tabId = chrome.devtools.inspectedWindow.tabId;
   elements.toggle.addEventListener('click', toggle);
   checkServer();
   setInterval(checkServer, 3000);
@@ -33,7 +35,7 @@ export function recordRequest(request) {
   seen.add(request.id);
   try {
     const records = toRecords(request, scenario);
-    if (records.length > 0) queue.push(records);
+    if (records.length > 0) queue.push({ events: records, session });
   } catch (e) {
     console.error('[GA4 Capture] Server record: request not readable:', e.message);
     failed++;
@@ -52,6 +54,7 @@ function toggle() {
       return;
     }
     startedAt = Date.now();
+    session++;
     sentRequests = sentEvents = failed = 0;
   }
   render();
@@ -74,19 +77,26 @@ async function flush() {
   flushing = true;
   try {
     while (queue.length > 0) {
+      const { events, session: sentSession } = queue[0];
       const response = await fetch(SERVER + '/events', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ events: queue[0] }),
+        body: JSON.stringify({ events }),
         signal: AbortSignal.timeout(5000)
       });
       if (response.status >= 500) throw new Error('HTTP ' + response.status);
-      const events = queue.shift();
       if (response.ok) {
-        sentRequests++;
-        sentEvents += events.length;
-      } else {
-        failed++;
+        const { stored, duplicates } = await response.json();
+        if (stored + duplicates !== events.length) throw new Error('not confirmed as stored');
+      }
+      queue.shift();
+      if (sentSession === session) {
+        if (response.ok) {
+          sentRequests++;
+          sentEvents += events.length;
+        } else {
+          failed++;
+        }
       }
       render();
     }

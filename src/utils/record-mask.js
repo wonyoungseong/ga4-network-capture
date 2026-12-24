@@ -17,13 +17,14 @@ const SENSITIVE = [
   new RegExp(START + '(?:(?:00|\\+)?82' + SEP + '*0?|0)' + SEP + '*1[016789]' + SEP + '*\\d{3,4}' + SEP + '*\\d{4}(?!\\d)', 'u'), // Korean mobile
   new RegExp(START + '0\\d{1,2}' + SEP + '+\\d{3,4}' + SEP + '+\\d{4}(?!\\d)', 'u'), // Korean landline
   new RegExp(START + '0\\d{8,10}(?!\\d)'),                                         // the same without separators
-  new RegExp('\\+' + SEP + '*\\d(?:' + SEP + '*\\d){7,14}(?!\\d)', 'u'),           // international
+  /^\s*10\d{8}\s*$/,                                                               // Korean mobile that lost its leading 0
+  new RegExp('(?:\\+|(?<!\\d)00)' + SEP + '*\\d(?:' + SEP + '*\\d){7,14}(?!\\d)', 'u'),           // international
   /(?<!\d)\(?\d{3}\)?[\s.-]+\d{3}[\s.-]+\d{4}(?!\d)/                               // 3-3-4
 ];
 
-const ID_NAME = /(?:^|[^a-z])(?:cid|uid|sid|(?:user|client|session)[^a-z0-9]?id)(?:[^a-z]|$)/;
+const ID_NAME = /(?:(?:^|[^a-z])(?:cid|uid|sid)|(?:user|client|session)[^a-z0-9]?id)(?:[^a-z]|$)/;
 // An ID written inside a longer value, such as user_id=abc or {"userId":"abc"}
-const ID_PAIR = /(?:^|[^a-z])(?:cid|uid|sid|(?:user|client|session)[^a-z0-9]?id)["']?\s*[:=]/i;
+const ID_PAIR = /(?:(?:^|[^a-z])(?:cid|uid|sid)|(?:user|client|session)[^a-z0-9]?id)["']?\s*[:=]/i;
 // Placeholder IDs say that no ID was set; matching them elsewhere would only hide QA evidence.
 const NOT_AN_ID = /^(?:undefined|null|none|nan|guest|true|false|\(not set\))$/i;
 
@@ -55,18 +56,19 @@ function stripQuery(text) {
   return match ? text.slice(0, match.index + match[0].search(/[?#]/)) : text;
 }
 
+/** Full-width and invisible characters must not hide a match */
+const toPlain = (text) => text.normalize('NFKC').replace(/\p{Cf}/gu, '');
+
 function isSensitive(text, ids) {
-  const plain = text.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  const plain = toPlain(text);
   if (ID_PAIR.test(plain) || SENSITIVE.some((pattern) => pattern.test(plain))) return true;
   const lower = plain.toLowerCase();
-  return ids.some((id) => (id.length >= 6 ? lower.includes(id) : lower === id));
+  // An ID under 4 characters is part of too many words, so it has to stand on its own
+  return ids.some((id) => (id.length >= 4 ? lower.includes(id) : lower.split(/[^\p{L}\p{N}]+/u).includes(id)));
 }
 
 export function maskValue(value, ids = []) {
-  if (typeof value === 'number') {
-    // A mobile number held as a number has lost its leading 0
-    return /^(?:82)?1[016789]\d{7,8}$/.test(String(value)) || isSensitive(String(value), ids) ? MASKED : value;
-  }
+  if (typeof value === 'number') return isSensitive(String(value), ids) ? MASKED : value;
   const text = String(value ?? '');
   const layers = decodeLayers(text);
   if (!layers) return MASKED;
@@ -101,8 +103,8 @@ function pagePath(location, ids) {
 function collectIds(params) {
   return params
     .filter((p) => /^(?:cid|uid|sid)(?:\[\d+\])?$/.test(p.key) || isIdName(p.paramName || p.userProperty || ''))
-    .map((p) => (decodeLayers(String(p.value)) ?? ['']).at(-1).trim().toLowerCase())
-    .filter((id) => id.length >= 4 && !NOT_AN_ID.test(id));
+    .map((p) => toPlain((decodeLayers(String(p.value)) ?? ['']).at(-1)).trim().toLowerCase())
+    .filter((id) => id !== '' && !NOT_AN_ID.test(id));
 }
 
 /**

@@ -49,9 +49,10 @@ function localDate(time) {
 function readRows(file) {
   return fs.readFileSync(file, 'utf8').split('\n').flatMap((line) => {
     try {
-      return line ? [JSON.parse(line)] : [];
+      const row = JSON.parse(line);
+      return isObject(row) ? [row] : [];
     } catch {
-      return [];  // a line cut off by a crash
+      return [];  // empty, or cut off by a crash
     }
   });
 }
@@ -143,7 +144,7 @@ export function createRecordServer(dataDir) {
       console.error(e);
       [status, body] = [500, { error: 'server error' }];
     }
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
     res.end(JSON.stringify(body));
   });
 }
