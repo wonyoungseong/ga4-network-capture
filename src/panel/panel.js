@@ -11,6 +11,7 @@
  * - recording.js: Screen recording, QA report, recording list
  * - detail-panel.js: Detail panel rendering, schema comparison, variable tracing
  * - schema-tab.js: GTM schema upload/rendering
+ * - server-record.js: Sends this tab's events to the local record server
  */
 
 import { parseGA4Request, flattenForCSV, GA4_PARAMS } from '../utils/ga4-parser.js';
@@ -39,6 +40,7 @@ import { initPromoFunnel, trackPromosFromRequest, clearPromoTracker, renderCurre
 import { initRecording, captureEventDuringRecording, updateRecordingListCount } from './modules/recording.js';
 import { initDetailPanel, selectRequest, hideDetailPanel, refreshDetailPanel, getSchemaMatchInfo, compareEventWithSchema, getTraceNodeDataMap } from './modules/detail-panel.js';
 import { initSchemaTab, loadSavedSchema } from './modules/schema-tab.js';
+import { initServerRecord, recordRequest } from './modules/server-record.js';
 
 // ===== Core State =====
 let requests = [];
@@ -83,6 +85,12 @@ async function init() {
   setupPanelResizer();
   setupExportDropdown();
   setupScreenshotModal();
+  initServerRecord({
+    toggle: elements.btnServerRecord,
+    scenario: elements.serverRecordScenario,
+    status: elements.serverRecordStatus,
+    count: elements.serverRecordCount
+  });
 
   // Initialize detail panel module
   initDetailPanel({
@@ -614,11 +622,14 @@ function updateScreenshotThumbnails(visitId) {
 const messageHandlers = {
   INIT_DATA(message) {
     requests = message.requests || [];
+    // Requests captured while the port was reconnecting arrive only here
+    requests.forEach(recordRequest);
     reprocessAllRequests();
     renderRequests();
   },
 
   NEW_REQUEST(message) {
+    recordRequest(message.request);
     addRequest(message.request);
   },
 

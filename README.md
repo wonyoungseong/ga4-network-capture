@@ -126,6 +126,42 @@ Record your testing session and review captured events alongside the video.
    - Download as WebM video files
    - See GA4 events captured during each recording
 
+### 서버 기록 (탭별 로컬 저장)
+
+개발자도구 패널에서 켠 탭의 GA4 이벤트만 이 PC의 로컬 서버에 쌓습니다.
+
+1. 서버를 켭니다. Windows는 `record-server\Start-GA4-Record-Server.cmd`를 더블클릭하고, 그 밖에는 `node record-server/server.mjs`를 실행합니다. Node.js 21 이상이 필요하고 설치할 패키지는 없습니다.
+2. 검수할 탭에서 개발자도구를 열고 **GA4 Capture** 패널로 갑니다.
+3. 시나리오 이름을 넣고 **서버 기록 켜기**를 누릅니다. 패널에 탭 번호, 서버 연결 상태, 보낸 건수가 나옵니다.
+4. 끝나면 **서버 기록 끄기**를 누릅니다. 탭이나 개발자도구를 닫아도 꺼집니다. 시나리오를 바꾸려면 껐다가 새 이름으로 켭니다.
+
+켜기 전에 나간 요청은 보내지 않습니다. 서버가 꺼져 있으면 요청이 패널에서 대기하다가 서버가 켜지면 전송됩니다. 대기 중에 개발자도구를 닫으면 그 요청은 사라집니다.
+
+**조회**
+
+```bash
+curl "http://127.0.0.1:8790/events?tabId=123"
+curl -G "http://127.0.0.1:8790/events" --data-urlencode "scenario=장바구니 담기" --data-urlencode "date=2026-12-24"
+```
+
+`tabId`, `scenario`, `date`는 모두 선택이고 함께 쓸 수 있습니다. 파일은 `record-server/data/ga4-YYYY-MM-DD.jsonl`에 한 줄에 이벤트 하나로 저장됩니다. 같은 요청 ID와 이벤트 순번은 한 번만 저장합니다. Chrome의 요청 번호는 브라우저를 다시 켜면 처음부터 시작하므로, 요청 ID에는 요청 시각을 함께 넣습니다.
+
+**저장하는 값과 가림**
+
+| 저장 | `requestId`, `eventIndex`, `tabId`, `scenario`, `time`, `tid`, `en`, `path`(페이지 주소의 경로), `dt`, `params`(ep, epn), `items` |
+|---|---|
+| `[masked]`로 바꿈 | 이름이 cid, uid, sid, user_id, client_id, session_id인 파라미터, 그 요청의 cid·uid·sid 값(4자 이상)이 든 값, 값 안에 `user_id=`처럼 적힌 ID, 이메일·전화번호 모양, 32자 이상 16진 값과 UUID |
+| 보내지 않음 | 위에 없는 모든 값(사용자 속성, 광고 ID 등), 주소의 쿼리 문자열과 `#` 뒤 |
+
+- 퍼센트 인코딩은 더 풀리지 않을 때까지 풀어 본 뒤 판정합니다. 10번을 넘기면 가립니다. base64 같은 다른 인코딩은 풀지 않습니다.
+- 값의 일부만 걸려도 값 전체를 가립니다. 전화번호와 모양이 같은 상품 번호도 가려질 수 있습니다.
+- 시나리오 이름은 입력한 그대로 저장되므로 개인정보를 넣지 마세요.
+- 상품 키는 이 확장의 파서가 붙인 이름입니다(`ID`, `Name`, `Price` 등). 파서의 표에 없는 약어는 `c2`, `cp`처럼 그대로 남습니다.
+
+**보안 범위**
+
+서버는 `127.0.0.1`에서만 듣고, 웹 페이지에서 온 요청은 거부합니다. 확장은 8790 포트에 있는 프로그램이 정말 이 서버인지 증명받지 않습니다. 같은 PC의 다른 프로그램이 이 포트를 먼저 차지하거나 조회 API를 부를 수 있습니다. 가림은 확장 안에서 끝나므로 이때 노출되는 것은 가린 값뿐입니다.
+
 ## Architecture
 
 ```

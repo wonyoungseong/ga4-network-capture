@@ -30,6 +30,12 @@ export function getElements() {
     btnExport: document.getElementById('btn-export'),
     btnCloseDetail: document.getElementById('btn-close-detail'),
 
+    // Server record elements
+    btnServerRecord: document.getElementById('btn-server-record'),
+    serverRecordScenario: document.getElementById('server-record-scenario'),
+    serverRecordStatus: document.getElementById('server-record-status'),
+    serverRecordCount: document.getElementById('server-record-count'),
+
     // Export dropdown elements
     exportMenu: document.getElementById('export-menu'),
     btnExportExcelImages: document.getElementById('btn-export-excel-images'),
