@@ -85,6 +85,17 @@ test('records only the switched-on tab and confirms every request with the serve
     await settle();
     expect(ui.count.textContent).toContain('보낸 요청 0건');
 
+    // A rejection that arrives after the switch is still shown
+    reply = (events) => new Promise((resolve) => { release = () => resolve([400, {}]); });
+    recordRequest(request());
+    await settle();
+    ui.toggle.click();
+    start('D');
+    release();
+    await settle();
+    expect(ui.count.textContent).toContain('보낸 요청 0건');
+    expect(ui.count.textContent).toContain('실패 누적 1건');
+
     // Not confirmed (odd 200, 500): kept and sent again. Rejected (400): dropped and shown
     for (const bad of [[200, {}], [200, { stored: 0, duplicates: 0 }], [500, {}]] as [number, unknown][]) {
       reply = () => bad;
@@ -100,7 +111,7 @@ test('records only the switched-on tab and confirms every request with the serve
     reply = () => [400, {}];
     recordRequest(request());
     await settle();
-    expect(ui.count.textContent).toContain('실패 1건');
+    expect(ui.count.textContent).toContain('실패 누적 2건');
   } finally {
     Object.assign(g, original);
     delete g.chrome;

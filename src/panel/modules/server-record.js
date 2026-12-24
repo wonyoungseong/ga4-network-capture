@@ -17,7 +17,7 @@ let connected = false;
 let flushing = false;
 let sentRequests = 0;
 let sentEvents = 0;
-let failed = 0;
+let failed = 0;  // for the life of the panel, so a rejected request never goes unseen
 
 export function initServerRecord(deps) {
   elements = deps;
@@ -55,7 +55,7 @@ function toggle() {
     }
     startedAt = Date.now();
     session++;
-    sentRequests = sentEvents = failed = 0;
+    sentRequests = sentEvents = 0;
   }
   render();
 }
@@ -90,13 +90,11 @@ async function flush() {
         if (stored + duplicates !== events.length) throw new Error('not confirmed as stored');
       }
       queue.shift();
-      if (sentSession === session) {
-        if (response.ok) {
-          sentRequests++;
-          sentEvents += events.length;
-        } else {
-          failed++;
-        }
+      if (!response.ok) {
+        failed++;
+      } else if (sentSession === session) {
+        sentRequests++;
+        sentEvents += events.length;
       }
       render();
     }
@@ -117,5 +115,5 @@ function render() {
   elements.status.textContent = connected ? '서버 연결됨' : '서버 연결 안 됨';
   elements.status.classList.toggle('server-record-error', !connected);
   elements.count.textContent = '탭 ' + tabId + ' · 보낸 요청 ' + sentRequests + '건 (이벤트 ' + sentEvents + '건)' +
-    (queue.length ? ' · 대기 ' + queue.length + '건' : '') + (failed ? ' · 실패 ' + failed + '건' : '');
+    (queue.length ? ' · 대기 ' + queue.length + '건' : '') + (failed ? ' · 실패 누적 ' + failed + '건' : '');
 }

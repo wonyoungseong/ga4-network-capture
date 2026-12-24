@@ -52,19 +52,23 @@ test('masks values that use malformed or excessive encoding', () => {
 });
 
 test('keeps ordinary QA values unchanged', () => {
-  for (const value of ['page_view', '메인 배너 1', '50%', '100%25', '2026-12-24 10:00:00', '1700000000000', '39000', 'SKU-110023', '0.0123456789', 'Q&A', '환불/교환? 안내', '', 'KRW']) {
+  for (const value of ['page_view', '메인 배너 1', '50%', '100%25', '2026-12-24 10:00:00', '1700000000000', '39000', 'SKU-110023', '0.0123456789', 'Q&A', '정말 좋은가요?', '', 'KRW']) {
     expect(maskValue(value)).toBe(value);
   }
   expect(maskValue(39000)).toBe(39000);
   expect(maskValue(0.5)).toBe(0.5);
 });
 
-test('drops the query string and fragment of any address', () => {
-  expect(maskValue('https://example.com/a?token=x&b=1#c')).toBe('https://example.com/a');
-  expect(maskValue(enc('https://example.com/a?token=x y', 2))).toBe('https://example.com/a');
-  expect(maskValue('/search?secret')).toBe('/search');
-  expect(maskValue('example.com/a?token=x')).toBe('example.com/a');
-  expect(maskValue('https://example.com/a#access_token')).toBe('https://example.com/a');
+test('masks everything after the first ? or #, whatever the value looks like', () => {
+  for (const before of ['https://example.com/a', '/search', 'example.com/a', 'checkout/return', 'return', '//example.com/a b', '']) {
+    for (const mark of ['?', '#']) {
+      for (const times of [0, 1, 2, 3]) {
+        for (const rest of ['access_token=demo', 'demo', ' demo x', 'a=1#demo', 'a\ndemo']) {
+          expect(maskValue(enc(before + mark + rest, times))).toBe(before + mark + MASKED);
+        }
+      }
+    }
+  }
 });
 
 test('masks numbers that are phone numbers or IDs', () => {
@@ -79,10 +83,18 @@ test('masks numbers that are phone numbers or IDs', () => {
 
 test('masks this request\'s user ID of any length inside other values', () => {
   const fields = (uid: string) => toRecords(request({ en: 'x', uid, dt: 'by ' + uid, 'ep.memo': 'member-' + uid, 'ep.n': '5', pr1: 'idSKU~nmfor ' + uid }), 'S1')[0];
-  for (const uid of ['7', 'ab1', '1234', '12345', 'Member99']) {
+  for (const uid of ['7', 'a-b', 'a_b', 'zq', '1234', '12345', 'Member99', 'undefined']) {
     expect(fields(uid)).toMatchObject({ dt: MASKED, params: { memo: MASKED, n: 5 + '' }, items: [{ ID: 'SKU', Name: MASKED }] });
   }
-  expect(fields('undefined').params.memo).toBe('member-undefined');
+  // A short ID also hides values that merely contain it
+  expect(fields('5').params.n).toBe(MASKED);
+});
+
+test('takes IDs from every kind of parameter, as they were written', () => {
+  const memo = (params: Record<string, string>) => toRecords(request({ en: 'x', 'ep.memo': 'is a-9z', ...params }), 'S1')[0].params.memo;
+  for (const key of ['uid', 'ep.user_id', 'epn.user_id', 'up.user_id', 'upn.userId']) expect(memo({ [key]: 'a-9z' })).toBe(MASKED);
+  expect(memo({ pr1: 'idSKU~k0user_id~v0a-9z' })).toBe(MASKED);
+  expect(memo({})).toBe('is a-9z');
 });
 
 test('masks an ID written inside a longer value', () => {
@@ -99,7 +111,7 @@ test('sends only the allowed fields', () => {
 
 test('masks ID parameters by name and by this request\'s own ID values', () => {
   const [record] = toRecords(request({
-    en: 'login', 'ep.user_id': 'a', 'ep.userId': 'b', 'ep.ap_client_id': 'c', 'ep.cid': 'd', 'epn.sid': '5', 'ep.UID': 'e', 'ep.loginuserid': 'f',
+    en: 'login', 'ep.user_id': 'id-001', 'ep.userId': 'id-002', 'ep.ap_client_id': 'id-003', 'ep.cid': 'id-004', 'epn.sid': '90005', 'ep.UID': 'id-006', 'ep.loginuserid': 'id-007',
     'ep.memo': 'by MEMBER-7788', 'ep.other': enc('member-7788', 2), 'ep.session': '1700000099', 'ep.video_id': 'v1',
     'ep.a@b.co': 'x'
   }), 'S1');
@@ -113,8 +125,11 @@ test('masks path segments and keeps the rest of the path', () => {
   const path = (dl: string) => toRecords(request({ en: 'x', dl }), 'S1')[0].path;
   expect(path('https://example.com/user/someone%2540example.com/orders')).toBe('/user/' + MASKED + '/orders');
   expect(path('https://example.com/u/' + CID)).toBe('/u/' + MASKED);
-  expect(path('https://example.com/a%3Ftoken=secret')).toBe('/a');
-  expect(path('not a url')).toBe('');
+  expect(path('https://example.com/a%3Ftoken=secret')).toBe('/a?' + MASKED);
+  expect(path('checkout/return?x=1#access_token=demo')).toBe('/checkout/return');
+  expect(path('//example.com/a#demo')).toBe('/a');
+  expect(path('https://exa mple.com/a')).toBe('');
+  expect(path('')).toBe('');
 });
 
 test('splits a batch into events with their own items', () => {
