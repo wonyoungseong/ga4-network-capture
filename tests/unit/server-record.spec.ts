@@ -25,14 +25,19 @@ test('records only the switched-on tab and confirms every request with the serve
   const stored = (events: any[]): [number, unknown] => [200, { stored: events.length, duplicates: 0 }];
   reply = stored;
   const received: string[] = [];
-  g.chrome = { devtools: { inspectedWindow: { tabId: TAB } } };
+  let report = (_message: unknown, _sender: unknown) => {};
+  g.chrome = {
+    devtools: { inspectedWindow: { tabId: TAB } },
+    runtime: { onMessage: { addListener(handler: typeof report) { report = handler; } } }
+  };
   g.setInterval = (handler: () => void) => { tick = handler; };
   g.fetch = async (url: string, init: any) => {
     if (!online) throw new Error('offline');
     if (url.endsWith('/health')) return Response.json({ service: 'ga4-record-server' });
-    const { events } = JSON.parse(init.body);
-    const [status, body] = await reply(events);
-    received.push(...events.map((e: any) => e.scenario + ':' + e.en));
+    const kind = url.split('/').pop()!;
+    const rows = JSON.parse(init.body)[kind];
+    const [status, body] = await reply(rows);
+    received.push(...rows.map((row: any) => row.scenario + ':' + (kind === 'clicks' ? row.path + ' ' + row.text : row.en)));
     return Response.json(body, { status });
   };
 
@@ -112,6 +117,31 @@ test('records only the switched-on tab and confirms every request with the serve
     recordRequest(request());
     await settle();
     expect(ui.count.textContent).toContain('실패 누적 2건');
+
+    // Clicks: only this tab's, only while recording; a click in a frame gets the address of the tab's page
+    reply = stored;
+    received.length = 0;
+    const click = (text: string, over = {}) => ({
+      type: 'PAGE_CLICK',
+      click: { time: Date.now(), url: 'https://example.com/own', tag: 'a', id: '', classes: '', steps: [], text, attributes: [], x: 1, y: 2, href: '', ...over }
+    });
+    const from = (tabId: number, frameId = 0) => ({ tab: { id: tabId, url: 'https://example.com/tab' }, frameId });
+    report(click('top'), from(TAB));
+    report(click('frame'), from(TAB, 3));
+    report(click('other tab'), from(8));
+    report(click('too early', { time: Date.now() - 60000 }), from(TAB));
+    report({ type: 'something else' }, from(TAB));
+    report(click('no tab'), {});
+    await settle();
+    expect(received).toEqual(['D:/own top', 'D:/tab frame']);
+    expect(ui.count.textContent).toContain('클릭 2건');
+    expect(ui.count.textContent).toContain('보낸 요청 3건');
+    ui.toggle.click();
+    report(click('off'), from(TAB));
+    await settle();
+    expect(received).toHaveLength(2);
+    start('E');
+    expect(ui.count.textContent).toContain('클릭 0건');
   } finally {
     Object.assign(g, original);
     delete g.chrome;

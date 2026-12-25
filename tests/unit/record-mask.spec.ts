@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { MASKED, maskValue, toRecords } from '../../src/utils/record-mask.js';
+import { MASKED, maskValue, toClickRecord, toRecords } from '../../src/utils/record-mask.js';
 
 const enc = (text: string, times: number): string => (times ? enc(encodeURIComponent(text), times - 1) : text);
 const hexEncode = (text: string) => [...text].map((c) => '%' + c.charCodeAt(0).toString(16)).join('');
@@ -144,4 +144,38 @@ test('splits a batch into events with their own items', () => {
     { ID: 'SKU1', Name: 'Cream', Price: '12000', member: MASKED },
     { ID: 'SKU2', Name: 'Toner' }
   ]);
+});
+
+const click = (over = {}) => ({
+  time: Date.parse('2026-12-24T01:00:00.000Z'), url: '', tag: 'a', id: 'buy', classes: ' btn  big ', text: '구매하기',
+  steps: [{ id: 'gnb', byId: '#gnb', byTag: 'div' }, { id: '', byId: '#', byTag: 'a:nth-of-type(2)' }],
+  attributes: [['ap-click-area', 'GNB'], ['data-sku', 'S1']], x: 10, y: 20, href: 'https://example.com/p/1', ...over
+});
+const clickRecord = (over = {}, pageUrl = 'https://example.com/shop?coupon=abc#top') =>
+  toClickRecord(click(over), { clickId: 'c1', tabId: 7, scenario: 'S1', pageUrl });
+
+test('sends only the allowed click fields', () => {
+  expect(clickRecord({ value: 'typed' })).toEqual({
+    clickId: 'c1', tabId: 7, scenario: 'S1', time: '2026-12-24T01:00:00.000Z', path: '/shop', tag: 'a', id: 'buy', class: 'btn big',
+    selector: '#gnb > a:nth-of-type(2)', text: '구매하기', attributes: { 'ap-click-area': 'GNB', 'data-sku': 'S1' }, x: 10, y: 20, href: 'https://example.com/p/1'
+  });
+});
+
+test('masks clicks by the same rules as events', () => {
+  expect(clickRecord({ href: 'https://example.com/p?user=1' }).href).toBe('https://example.com/p?' + MASKED);
+  expect(clickRecord({ href: 'tel:010-1234-5678' }).href).toBe(MASKED);
+  expect(clickRecord({}, 'https://example.com/u/' + CID).path).toBe('/u/' + MASKED);
+  expect(clickRecord({ text: 'someone@example.com 님' }).text).toBe(MASKED);
+  expect(clickRecord({ classes: 'btn u-' + CID }).class).toBe('btn ' + MASKED);
+  const id = 'm-someone@example.com';
+  expect(clickRecord({ id, steps: [{ id, byId: '#escaped', byTag: 'a' }] })).toMatchObject({ id: MASKED, selector: 'a' });
+  expect(clickRecord({ attributes: [['data-user-id', 'zq9'], ['ap-click-data', '{"userId":"abc"}'], ['data-memo', 'by ZQ9']], text: 'zq9 님' }))
+    .toMatchObject({ attributes: { 'data-user-id': MASKED, 'ap-click-data': MASKED, 'data-memo': MASKED }, text: MASKED });
+  expect(clickRecord({ text: 'by zq9' }, 'https://example.com/?uid=zq9').text).toBe(MASKED);
+});
+
+test('cuts long click values only after judging them', () => {
+  expect(clickRecord({ text: '가'.repeat(150) }).text).toBe('가'.repeat(100));
+  expect(clickRecord({ text: '가'.repeat(90) + ' someone@example.com' }).text).toBe(MASKED);
+  expect(clickRecord({ attributes: [['data-x', '가'.repeat(1500)]] }).attributes['data-x']).toHaveLength(1000);
 });

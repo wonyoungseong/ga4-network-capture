@@ -1,6 +1,6 @@
 /**
- * Turns a captured GA4 request into the records sent to the local record server.
- * Allow list: only the fields built in toRecords() leave the extension, and every value is masked first.
+ * Turns a captured GA4 request or click into the records sent to the local record server.
+ * Allow list: only the fields built in toRecords() and toClickRecord() leave the extension, and every value is masked first.
  */
 import { parseGA4Request, parsePostData } from './ga4-parser.js';
 
@@ -131,4 +131,34 @@ export function toRecords(request, scenario) {
       items: Object.values(products).map((item) => maskFields(Object.entries(item), ids))
     };
   });
+}
+
+const MAX_CLICK_TEXT = 100;
+const MAX_CLICK_VALUE = 1000;
+
+const queryEntries = (address) => URL.canParse(address) ? [...new URL(address).searchParams] : [];
+
+/** One record for a click reported by content/click-capture.js; pageUrl is the address of the tab's page */
+export function toClickRecord(click, { clickId, tabId, scenario, pageUrl }) {
+  const ids = collectIds([...click.attributes, ...queryEntries(pageUrl), ...queryEntries(click.href)]);
+  // Mask before cutting, so that a cut cannot hide what the value was
+  const mask = (value, max = MAX_CLICK_VALUE) => maskValue(value, ids).slice(0, max);
+  return {
+    clickId,
+    tabId,
+    scenario,
+    time: new Date(click.time).toISOString(),
+    path: pagePath(pageUrl, ids),
+    tag: mask(click.tag),
+    id: mask(click.id),
+    // Each class and each step on its own: the # in a selector is not the start of a page fragment
+    class: click.classes.split(/\s+/).map((name) => mask(name)).join(' ').trim(),
+    selector: click.steps.map((step) => step.id && mask(step.id) === step.id ? step.byId : step.byTag).join(' > '),
+    text: mask(click.text, MAX_CLICK_TEXT),
+    attributes: Object.fromEntries(Object.entries(maskFields(click.attributes, ids))
+      .map(([name, value]) => [name, value.slice(0, MAX_CLICK_VALUE)])),
+    x: click.x,
+    y: click.y,
+    href: mask(click.href)
+  };
 }

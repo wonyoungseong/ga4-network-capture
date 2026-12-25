@@ -21,6 +21,15 @@
   "background": {
     "service_worker": "background/service-worker.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content/click-capture.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_origin_as_fallback": true
+    }
+  ],
   "devtools_page": "devtools/devtools.html",
   "icons": {
     "16": "icons/icon16.png",
