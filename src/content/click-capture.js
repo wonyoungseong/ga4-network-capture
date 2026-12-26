@@ -5,9 +5,11 @@
  */
 (() => {
   const AP_NAMES = ['ap-click-area', 'ap-click-name', 'ap-click-data'];
-  const ACTION = 'a[href], area[href], button, [role="button" i], ' + AP_NAMES.map((name) => '[' + name + ']').join(', ');
+  const LINK = 'a[href], area[href]';
+  const ACTION = LINK + ', button, [role="button" i]';
+  const TRACKED = AP_NAMES.map((name) => '[' + name + ']').join(', ');
   const PASSWORD = 'input[type="password" i], input[autocomplete*="password" i]';
-  // Fields whose text or data- attributes can repeat what the user entered
+  // Fields whose text, data- attributes or ap-click-data can repeat what the user entered
   const FIELD = 'textarea, select, option, input:not([type="button" i], [type="submit" i], [type="reset" i], [type="image" i], [type="checkbox" i], [type="radio" i])';
   // The panel keeps the first half; the rest only lets it recognize a value that crosses that point
   const MAX_TEXT = 200;
@@ -17,9 +19,28 @@
   const attr = (el, name) => el.getAttribute(name) ?? '';
   const isField = (el) => el.matches(FIELD) || el.isContentEditable === true;
 
+  /** The pressed element and its ancestors, also inside closed shadow roots, where the event only names the host */
+  function elementPath(event) {
+    const path = event.composedPath().filter((node) => node.nodeType === Node.ELEMENT_NODE);
+    while (path[0] instanceof HTMLElement && !isField(path[0])) {
+      const root = chrome.dom?.openOrClosedShadowRoot(path[0]);
+      const inner = root?.elementFromPoint(event.clientX, event.clientY);
+      if (!inner || inner.getRootNode() !== root) break;
+      const above = [];
+      for (let el = inner; el; el = el.parentElement) above.push(el);
+      path.unshift(...above);
+    }
+    return path;
+  }
+
+  function isHidden(el) {
+    // An element with display: contents has no box of its own, but its text shows
+    return getComputedStyle(el).display !== 'contents' && !el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+  }
+
   function blockOf(node) {
     let el = node.parentElement;
-    while (el?.parentElement && getComputedStyle(el).display.startsWith('inline')) el = el.parentElement;
+    while (el?.parentElement && /^(?:inline|contents)/.test(getComputedStyle(el).display)) el = el.parentElement;
     return el;
   }
 
@@ -27,7 +48,7 @@
     if (isField(root)) return '';
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, (node) => {
       if (node.nodeType === Node.TEXT_NODE || node.localName === 'br') return NodeFilter.FILTER_ACCEPT;
-      return isField(node) || !node.checkVisibility({ visibilityProperty: true }) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+      return isField(node) || isHidden(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
     });
     let text = '';
     let block = null;
@@ -59,6 +80,7 @@
   function readAttributes(target, path, action) {
     const found = new Map();
     for (const name of AP_NAMES) {
+      if (name === 'ap-click-data' && isField(target)) continue;
       const owner = path.find((el) => el.hasAttribute(name));
       if (owner) found.set(name, attr(owner, name));
     }
@@ -73,11 +95,11 @@
   }
 
   function describe(event) {
-    const path = event.composedPath().filter((node) => node.nodeType === Node.ELEMENT_NODE);
+    const path = elementPath(event);
     const target = path[0];
     if (!target || path.some((el) => el.matches(PASSWORD))) return null;
-    const action = path.find((el) => el.matches(ACTION));
-    const link = path.find((el) => el.matches('a[href], area[href]'));
+    const action = path.find((el) => el.matches(ACTION)) ?? path.find((el) => el.matches(TRACKED));
+    const href = path.find((el) => el.matches(LINK))?.href ?? '';
     return {
       // When the user clicked, not when this ran: a request the click causes must never look earlier than the click
       time: Math.floor(Date.now() - (performance.now() - event.timeStamp)),
@@ -90,7 +112,8 @@
       attributes: readAttributes(target, path, action),
       x: Math.round(event.clientX),
       y: Math.round(event.clientY),
-      href: link ? String(link.href.baseVal ?? link.href).slice(0, MAX_VALUE) : ''
+      // SVG links hold the address as written
+      href: typeof href === 'string' ? href : URL.parse(href.baseVal, document.baseURI)?.href ?? ''
     };
   }
 

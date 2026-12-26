@@ -167,6 +167,9 @@ test('masks clicks by the same rules as events', () => {
   expect(clickRecord({}, 'https://example.com/u/' + CID).path).toBe('/u/' + MASKED);
   expect(clickRecord({ text: 'someone@example.com 님' }).text).toBe(MASKED);
   expect(clickRecord({ classes: 'btn u-' + CID }).class).toBe('btn ' + MASKED);
+  expect(clickRecord({ classes: 'tel 010 1234 5678' }).class).toBe(MASKED);
+  expect(clickRecord({ classes: 'bg-[#fff] big' }).class).toBe('bg-[#' + MASKED + ' big');
+  expect(clickRecord({ href: 'https://example.com/p?x=' + 'a'.repeat(3000) + '&uid=zq9', text: 'zq9 님' })).toMatchObject({ href: 'https://example.com/p?' + MASKED, text: MASKED });
   const id = 'm-someone@example.com';
   expect(clickRecord({ id, steps: [{ id, byId: '#escaped', byTag: 'a' }] })).toMatchObject({ id: MASKED, selector: 'a' });
   expect(clickRecord({ attributes: [['data-user-id', 'zq9'], ['ap-click-data', '{"userId":"abc"}'], ['data-memo', 'by ZQ9']], text: 'zq9 님' }))

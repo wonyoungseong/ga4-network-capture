@@ -136,6 +136,12 @@ export function toRecords(request, scenario) {
 const MAX_CLICK_TEXT = 100;
 const MAX_CLICK_VALUE = 1000;
 
+/** Each class on its own, because a # in one is not the start of a page fragment; then together, for a value split by spaces */
+function maskClasses(classes, ids) {
+  const masked = classes.split(/\s+/).map((name) => maskValue(name, ids)).join(' ').trim();
+  return maskValue(masked.replace(/[?#]/g, ' '), ids) === MASKED ? MASKED : masked;
+}
+
 const queryEntries = (address) => URL.canParse(address) ? [...new URL(address).searchParams] : [];
 
 /** One record for a click reported by content/click-capture.js; pageUrl is the address of the tab's page */
@@ -151,14 +157,13 @@ export function toClickRecord(click, { clickId, tabId, scenario, pageUrl }) {
     path: pagePath(pageUrl, ids),
     tag: mask(click.tag),
     id: mask(click.id),
-    // Each class and each step on its own: the # in a selector is not the start of a page fragment
-    class: click.classes.split(/\s+/).map((name) => mask(name)).join(' ').trim(),
+    class: maskClasses(click.classes, ids).slice(0, MAX_CLICK_VALUE),
     selector: click.steps.map((step) => step.id && mask(step.id) === step.id ? step.byId : step.byTag).join(' > '),
     text: mask(click.text, MAX_CLICK_TEXT),
     attributes: Object.fromEntries(Object.entries(maskFields(click.attributes, ids))
       .map(([name, value]) => [name, value.slice(0, MAX_CLICK_VALUE)])),
     x: click.x,
     y: click.y,
-    href: mask(click.href)
+    href: mask(click.href.slice(0, 2 * MAX_CLICK_VALUE))  // its IDs were taken from the whole address
   };
 }

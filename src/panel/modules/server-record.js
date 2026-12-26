@@ -12,6 +12,7 @@ let elements;
 let tabId;
 let startedAt = null;  // null while off
 let scenario = '';
+let clickPeriod = null;  // the latest recording: { from, to, scenario, session }
 let session = 0;  // counts belong to the latest recording; older queued requests are still sent
 let connected = false;
 let flushing = false;
@@ -48,9 +49,11 @@ export function recordRequest(request) {
 
 /** Queue a click reported by content/click-capture.js if this tab is being recorded */
 function recordClick(message, sender) {
-  if (message?.type !== 'PAGE_CLICK' || startedAt === null || sender.tab?.id !== tabId) return;
+  if (message?.type !== 'PAGE_CLICK' || clickPeriod === null || sender.tab?.id !== tabId) return;
   const { click } = message;
-  if (click.time < startedAt) return;
+  const { from, to, scenario, session } = clickPeriod;
+  // Judged by when it was made: a click can arrive just after the recording was switched off
+  if (click.time < from || click.time > to) return;
   try {
     const pageUrl = sender.frameId === 0 ? click.url : sender.tab.url;
     queue.push({ kind: 'clicks', rows: [toClickRecord(click, { clickId: crypto.randomUUID(), tabId, scenario, pageUrl })], session });
@@ -65,6 +68,7 @@ function recordClick(message, sender) {
 function toggle() {
   if (startedAt !== null) {
     startedAt = null;
+    clickPeriod.to = Date.now();
   } else {
     scenario = elements.scenario.value.trim();
     if (!scenario) {
@@ -73,6 +77,7 @@ function toggle() {
     }
     startedAt = Date.now();
     session++;
+    clickPeriod = { from: startedAt, to: Infinity, scenario, session };
     sentRequests = sentEvents = sentClicks = 0;
   }
   render();

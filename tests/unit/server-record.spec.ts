@@ -136,10 +136,14 @@ test('records only the switched-on tab and confirms every request with the serve
     expect(received).toEqual(['D:/own top', 'D:/tab frame']);
     expect(ui.count.textContent).toContain('클릭 2건');
     expect(ui.count.textContent).toContain('보낸 요청 3건');
-    ui.toggle.click();
-    report(click('off'), from(TAB));
+    const made = click('made before the stop');
     await settle();
-    expect(received).toHaveLength(2);
+    ui.toggle.click();
+    await settle();
+    report(click('off'), from(TAB));
+    report(made, from(TAB));
+    await settle();
+    expect(received.slice(2)).toEqual(['D:/own made before the stop']);
     start('E');
     expect(ui.count.textContent).toContain('클릭 0건');
   } finally {
