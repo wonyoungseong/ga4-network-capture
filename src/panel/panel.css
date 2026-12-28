@@ -131,6 +131,10 @@ body {
   border-color: #be1100;
 }
 
+#server-record-name {
+  overflow-wrap: anywhere;
+}
+
 #server-record-status {
   color: #89d185;
 }

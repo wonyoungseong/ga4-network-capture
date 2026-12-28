@@ -123,3 +123,55 @@ test('applies the same checks to clicks as to events', async () => {
   await postClicks([click({ value: 'typed' })]);
   expect((await call('GET', '/clicks')).json.clicks[0]).toEqual({ ...click(), noEvent: true, events: [] });
 });
+
+test('finds events and clicks between from and to, in local time unless a zone is given', async () => {
+  const at = (minute: number, second = 0) => new Date(2026, 11, 28, 19, minute, second).toISOString();
+  await post([event({ requestId: 'a', time: at(29, 59) }), event({ requestId: 'b', time: at(30) }), event({ requestId: 'c', scenario: 'S2', time: at(45) }), event({ requestId: 'd', time: at(45, 1) })]);
+  await postClicks([click({ clickId: 'k1', time: at(29) }), click({ clickId: 'k2', time: at(44, 59) })]);
+  const ids = async (query: Record<string, string>) => (await call('GET', '/events?' + new URLSearchParams(query))).json.events.map((e: any) => e.requestId);
+  expect(await ids({ from: '2026-12-28T19:30', to: '2026-12-28T19:45' })).toEqual(['b', 'c']);
+  expect(await ids({ from: '2026-12-28 19:30:01' })).toEqual(['c', 'd']);
+  expect(await ids({ to: '2026-12-28T19:29:59.000' })).toEqual(['a']);
+  expect(await ids({ from: at(30), to: at(30) })).toEqual(['b']);
+  const shifted = new Date(Date.parse(at(45)) + 9 * 3600000).toISOString().slice(0, 19) + '+09:00';
+  expect(await ids({ from: shifted })).toEqual(['c', 'd']);
+  expect(await ids({ from: '2026-12-28T19:30', scenario: 'S1', date: '2026-12-28', tabId: '7' })).toEqual(['b', 'd']);
+  expect(await ids({ from: '2026-12-28T19:30', date: '2026-12-27' })).toEqual([]);
+
+  // The range picks the clicks; a click keeps the events of its window
+  const { json } = await call('GET', '/clicks?from=2026-12-28T19:30&to=2026-12-28T19:44:59');
+  expect(json.clicks.map((c: any) => [c.clickId, c.events.map((e: any) => e.requestId)])).toEqual([['k2', ['c', 'd']]]);
+
+  for (const bad of ['', 'x', '2026-12-28', '19:30', '2026-02-30T10:00', '2026-13-01T10:00', '2026-12-28T25:00', '2026-12-28T19:60', '2026-12-28T19:30+09:00', '1798453800000']) {
+    for (const route of ['/events', '/clicks']) {
+      for (const name of ['from', 'to']) expect((await call('GET', route + '?' + name + '=' + bad.replace(' ', '%20'))).status, name + '=' + bad).toBe(400);
+    }
+  }
+  expect((await call('GET', '/events?from=2026-12-28T20:00&to=2026-12-28T19:00')).status).toBe(400);
+});
+
+test('lists each scenario with its first and last time and its counts', async () => {
+  expect((await call('GET', '/scenarios')).json).toEqual({ count: 0, scenarios: [] });
+  await post([
+    event({ scenario: 'later', time: '2026-12-26T01:00:00.000Z' }),
+    event({ requestId: '2', time: '2026-12-25T01:00:00.000Z' }), event({ requestId: '3', time: '2026-12-24T01:00:00.000Z' })
+  ]);
+  await postClicks([click({ time: '2026-12-24T00:59:00.000Z' }), click({ clickId: 'c2', scenario: 'clicks only', time: '2026-12-27T01:00:00.000Z' })]);
+  expect((await call('GET', '/scenarios')).json).toEqual({
+    count: 3,
+    scenarios: [
+      { scenario: 'S1', firstTime: '2026-12-24T00:59:00.000Z', lastTime: '2026-12-25T01:00:00.000Z', events: 2, clicks: 1 },
+      { scenario: 'later', firstTime: '2026-12-26T01:00:00.000Z', lastTime: '2026-12-26T01:00:00.000Z', events: 1, clicks: 0 },
+      { scenario: 'clicks only', firstTime: '2026-12-27T01:00:00.000Z', lastTime: '2026-12-27T01:00:00.000Z', events: 0, clicks: 1 }
+    ]
+  });
+  expect((await call('GET', '/scenarios', { origin: 'https://example.com' })).status).toBe(403);
+});
+
+test('keeps returning stored lines without a readable time, except from a range', async () => {
+  await post([event()]);
+  fs.appendFileSync(path.join(dir, 'ga4-2026-12-24.jsonl'), JSON.stringify(event({ requestId: 'odd', time: 'nope' })) + '\n{"requestId":"bare"}\n');
+  expect((await call('GET', '/events')).json.events.map((e: any) => e.requestId)).toEqual(['1-42', 'odd', 'bare']);
+  expect((await call('GET', '/events?from=2026-12-01T00:00')).json.count).toBe(1);
+  expect((await call('GET', '/scenarios')).json).toMatchObject({ count: 1, scenarios: [{ scenario: 'S1', events: 1 }] });
+});

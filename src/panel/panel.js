@@ -87,7 +87,8 @@ async function init() {
   setupScreenshotModal();
   initServerRecord({
     toggle: elements.btnServerRecord,
-    scenario: elements.serverRecordScenario,
+    memo: elements.serverRecordMemo,
+    name: elements.serverRecordName,
     status: elements.serverRecordStatus,
     count: elements.serverRecordCount
   });

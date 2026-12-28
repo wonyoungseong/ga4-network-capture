@@ -13,8 +13,32 @@ class FakeElement {
   textContent = ''; value = ''; disabled = false; click = () => {};
   classList = { toggle() {} };
   addEventListener(_: string, handler: () => void) { this.click = handler; }
-  focus() {}
 }
+
+/** The panel's Chrome APIs, with a page whose address and cookies a test can change */
+function fakeChrome(page: { host: string; cookie: string | null }) {
+  const listeners = { message: (_message: unknown, _sender: unknown) => {}, navigated: (_url: string) => {} };
+  const chrome = {
+    devtools: {
+      inspectedWindow: {
+        tabId: TAB,
+        eval(code: string, done: (result: unknown, error?: unknown) => void) {
+          if (page.cookie === null) return done(undefined, { isError: true });
+          done(new Function('location', 'document', 'return ' + code)({ hostname: page.host }, { cookie: page.cookie }));
+        }
+      },
+      network: { onNavigated: { addListener(handler: typeof listeners.navigated) { listeners.navigated = handler; } } }
+    },
+    runtime: { onMessage: { addListener(handler: typeof listeners.message) { listeners.message = handler; } } }
+  };
+  return { chrome, listeners };
+}
+function fakeStorage() {
+  const data = new Map<string, string>();
+  return { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value); } };
+}
+const fakeUi = () => ({ toggle: new FakeElement(), memo: new FakeElement(), name: new FakeElement(), status: new FakeElement(), count: new FakeElement() });
+const define = (name: string, value: unknown) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
 
 test('records only the switched-on tab and confirms every request with the server', async () => {
   const g = globalThis as any;
@@ -25,11 +49,10 @@ test('records only the switched-on tab and confirms every request with the serve
   const stored = (events: any[]): [number, unknown] => [200, { stored: events.length, duplicates: 0 }];
   reply = stored;
   const received: string[] = [];
-  let report = (_message: unknown, _sender: unknown) => {};
-  g.chrome = {
-    devtools: { inspectedWindow: { tabId: TAB } },
-    runtime: { onMessage: { addListener(handler: typeof report) { report = handler; } } }
-  };
+  const { chrome, listeners } = fakeChrome({ host: 'example.test', cookie: '' });
+  const report = (message: unknown, sender: unknown) => listeners.message(message, sender);
+  g.chrome = chrome;
+  define('localStorage', fakeStorage());
   g.setInterval = (handler: () => void) => { tick = handler; };
   g.fetch = async (url: string, init: any) => {
     if (!online) throw new Error('offline');
@@ -37,19 +60,17 @@ test('records only the switched-on tab and confirms every request with the serve
     const kind = url.split('/').pop()!;
     const rows = JSON.parse(init.body)[kind];
     const [status, body] = await reply(rows);
-    received.push(...rows.map((row: any) => row.scenario + ':' + (kind === 'clicks' ? row.path + ' ' + row.text : row.en)));
+    received.push(...rows.map((row: any) => row.scenario.split('_').at(-1) + ':' + (kind === 'clicks' ? row.path + ' ' + row.text : row.en)));
     return Response.json(body, { status });
   };
 
   try {
-    const ui = { toggle: new FakeElement(), scenario: new FakeElement(), status: new FakeElement(), count: new FakeElement() };
-    const start = (name: string) => { ui.scenario.value = name; ui.toggle.click(); };
+    const ui = fakeUi();
+    const start = (memo: string) => { ui.memo.value = memo; ui.toggle.click(); };
     initServerRecord(ui);
     await settle();
 
-    // Off, or no scenario name: nothing is sent
-    recordRequest(request());
-    ui.toggle.click();
+    // Off: nothing is sent
     recordRequest(request());
     await settle();
     expect(received).toEqual([]);
@@ -149,5 +170,93 @@ test('records only the switched-on tab and confirms every request with the serve
   } finally {
     Object.assign(g, original);
     delete g.chrome;
+    delete g.localStorage;
+  }
+});
+
+test('names each recording by its start time, host and browser, with an optional memo', async () => {
+  const g = globalThis as any;
+  const original = { setInterval: g.setInterval, fetch: g.fetch, Date };
+  let now = new Date(2026, 11, 28, 19, 30, 5).getTime();
+  let tick = () => {};
+  const page = { host: 'example.test', cookie: 'a=1; _ga=GA1.1.1234567890.1700001234; _ga_X=GS2.1.s1' as string | null };
+  const { chrome, listeners } = fakeChrome(page);
+  g.chrome = chrome;
+  define('localStorage', fakeStorage());
+  g.setInterval = (handler: () => void) => { tick = handler; };
+  g.fetch = async () => { throw new Error('offline'); };
+  g.Date = class extends original.Date {
+    constructor(...args: any[]) { super(...(args.length ? args : [now]) as [number]); }
+    static now() { return now; }
+  };
+
+  try {
+    const ui = fakeUi();
+    initServerRecord(ui);
+    const shown = () => ui.name.textContent;
+    const on = () => { ui.toggle.click(); return shown(); };
+    const off = () => { ui.toggle.click(); return shown(); };
+
+    // Shown before the start, and only the last 4 digits of the client ID
+    expect(shown()).toBe('추천 이름: 20261228-1930_example.test_u1234');
+    expect(on()).toBe('기록 이름: 20261228-1930_example.test_u1234');
+    expect(ui.memo.disabled).toBe(true);
+
+    // The same minute gets another name, also with a memo and in a panel that knows only the storage
+    expect(off()).toBe('추천 이름: 20261228-1930_example.test_u1234-2');
+    on();
+    ui.memo.value = ' 장바구니 ';
+    expect(off()).toBe('추천 이름: 20261228-1930_example.test_u1234_장바구니');
+    on();
+    expect(off()).toBe('추천 이름: 20261228-1930_example.test_u1234-2_장바구니');
+    expect(JSON.parse(g.localStorage.getItem('ga4_server_record_names'))).toHaveLength(3);
+    g.localStorage.setItem('ga4_server_record_names', JSON.stringify(['20261228-1931_example.test_u1234']));
+
+    // A later start gets its own time, not the one last shown
+    ui.memo.value = '';
+    now += 60000;
+    expect(on()).toBe('기록 이름: 20261228-1931_example.test_u1234-2');
+    now += 60000;
+    expect(off()).toBe('추천 이름: 20261228-1932_example.test_u1234');
+
+    // What cannot be read is left out, and the recording still starts
+    for (const cookie of ['', '_ga=member-0099', '_ga=GA1.1.amp-AbC1234', 'x_ga=GA1.1.1.1700001234']) {
+      page.cookie = cookie;
+      tick();
+      expect(shown()).toBe('추천 이름: 20261228-1932_example.test');
+    }
+    page.cookie = '_ga=GA1.2-2.1234567890.1700005678';
+    tick();
+    expect(shown()).toBe('추천 이름: 20261228-1932_example.test_u5678');
+    page.cookie = null;
+    listeners.navigated('https://other.test/path?user_id=1');
+    expect(shown()).toBe('추천 이름: 20261228-1932_other.test');
+    listeners.navigated('about:blank');
+    expect(on()).toBe('기록 이름: 20261228-1932');
+    off();
+
+    // The host goes through the mask; a page that answers with something else adds nothing
+    listeners.navigated('https://' + 'a1'.repeat(16) + '.example.test/');
+    expect(shown()).toBe('추천 이름: 20261228-1932_[masked]');
+    chrome.devtools.inspectedWindow.eval = (_code, done) => done(['example.test', '1234567890.1700001234']);
+    tick();
+    expect(shown()).toBe('추천 이름: 20261228-1932_example.test');
+
+    chrome.devtools.inspectedWindow.eval = (_code, done) => done(['any text a page likes', '1234']);
+    tick();
+    expect(shown()).toBe('추천 이름: 20261228-1932_u1234');
+    chrome.devtools.inspectedWindow.eval = (_code, done) => done(['example.test', '']);
+    tick();
+    g.localStorage.setItem('ga4_server_record_names', '{}');
+    expect(shown()).toBe('추천 이름: 20261228-1932_example.test');
+
+    // Without storage it still starts, and still avoids this panel's own names
+    define('localStorage', { getItem() { throw new Error('denied'); }, setItem() { throw new Error('denied'); } });
+    expect(on()).toBe('기록 이름: 20261228-1932_example.test');
+    expect(off()).toBe('추천 이름: 20261228-1932_example.test-2');
+  } finally {
+    Object.assign(g, original);
+    delete g.chrome;
+    delete g.localStorage;
   }
 });
