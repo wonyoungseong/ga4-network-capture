@@ -10,6 +10,7 @@
  * - recording.js: Screen recording, QA report, recording list
  * - detail-panel.js: Detail panel rendering, schema comparison, variable tracing
  * - schema-tab.js: GTM schema upload/rendering
+ * - server-record.js: Sends this tab's events to the local record server
  */
 
 import { parseGA4Request, flattenForCSV, GA4_PARAMS } from '../utils/ga4-parser.js';
@@ -37,6 +38,7 @@ import { initPromoFunnel, trackPromosFromRequest, clearPromoTracker, renderCurre
 import { initRecording, captureEventDuringRecording, updateRecordingListCount } from './modules/recording.js';
 import { initDetailPanel, selectRequest, hideDetailPanel, refreshDetailPanel, getSchemaMatchInfo, compareEventWithSchema, getTraceNodeDataMap } from './modules/detail-panel.js';
 import { initSchemaTab, loadSavedSchema } from './modules/schema-tab.js';
+import { initServerRecord, recordRequest } from './modules/server-record.js';
 
 // ===== Core State =====
 let requests = [];
@@ -79,6 +81,13 @@ const elements = {
   btnClear: document.getElementById('btn-clear'),
   btnExport: document.getElementById('btn-export'),
   btnCloseDetail: document.getElementById('btn-close-detail'),
+
+  // Server record elements
+  btnServerRecord: document.getElementById('btn-server-record'),
+  serverRecordMemo: document.getElementById('server-record-memo'),
+  serverRecordName: document.getElementById('server-record-name'),
+  serverRecordStatus: document.getElementById('server-record-status'),
+  serverRecordCount: document.getElementById('server-record-count'),
 
   // Export dropdown elements
   exportMenu: document.getElementById('export-menu'),
@@ -310,6 +319,13 @@ async function init() {
   setupPanelResizer();
   setupExportDropdown();
   setupScreenshotModal();
+  initServerRecord({
+    toggle: elements.btnServerRecord,
+    memo: elements.serverRecordMemo,
+    name: elements.serverRecordName,
+    status: elements.serverRecordStatus,
+    count: elements.serverRecordCount
+  });
 
   // Initialize detail panel module
   initDetailPanel({
@@ -831,6 +847,8 @@ function receive_message(message) {
     switch (message.type) {
       case 'INIT_DATA':
         requests = message.requests || [];
+        // Requests captured while the port was reconnecting arrive only here
+        requests.forEach(recordRequest);
         // Parse and track items for existing requests
         clearConsistencyTracker();
         isBatchProcessing = true;
@@ -846,6 +864,7 @@ function receive_message(message) {
         break;
 
       case 'NEW_REQUEST':
+        recordRequest(message.request);
         addRequest(message.request);
         break;
 
