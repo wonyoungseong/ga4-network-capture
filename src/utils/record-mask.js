@@ -97,22 +97,15 @@ function collectIds(entries) {
     .filter((id) => id !== '');
 }
 
-const parsedOf = (request) => request.parsed || parseGA4Request(request.url, request.postData);
-const rawEntriesOf = (request) => [...new URL(request.url).searchParams, ...parsePostData(request.postData)];
-
-/** The ID values a request carries */
-export function requestIds(request) {
-  return collectIds([...rawEntriesOf(request), ...parsedOf(request).params.flatMap((p) => Object.entries(p.compressedProduct ?? {}))]);
-}
-
 /**
  * One record per event in the request.
  * Chrome restarts request IDs with the browser, so the request time is part of requestId.
  */
 export function toRecords(request, scenario) {
-  const parsed = parsedOf(request);
-  const ids = requestIds(request);
-  const raw = new Map(rawEntriesOf(request));
+  const parsed = request.parsed || parseGA4Request(request.url, request.postData);
+  const rawEntries = [...new URL(request.url).searchParams, ...parsePostData(request.postData)];
+  const ids = collectIds([...rawEntries, ...parsed.params.flatMap((p) => Object.entries(p.compressedProduct ?? {}))]);
+  const raw = new Map(rawEntries);
   // The parser turns epn text into numbers, which can hide what the text was: judge the text as well
   const paramValue = (name, param, index) => {
     const text = raw.get('epn[' + index + '].' + name) ?? raw.get('epn.' + name);
@@ -151,12 +144,9 @@ function maskClasses(classes, ids) {
 
 const queryEntries = (address) => URL.canParse(address) ? [...new URL(address).searchParams] : [];
 
-/** The ID values a click carries, in its attributes and the addresses of the page and the link */
-export const clickIds = (click, pageUrl) => collectIds([...click.attributes, ...queryEntries(pageUrl), ...queryEntries(click.href)]);
-
 /** One record for a click reported by content/click-capture.js; pageUrl is the address of the tab's page */
 export function toClickRecord(click, { clickId, tabId, scenario, pageUrl }) {
-  const ids = clickIds(click, pageUrl);
+  const ids = collectIds([...click.attributes, ...queryEntries(pageUrl), ...queryEntries(click.href)]);
   // Mask before cutting, so that a cut cannot hide what the value was
   const mask = (value, max = MAX_CLICK_VALUE) => maskValue(value, ids).slice(0, max);
   return {
