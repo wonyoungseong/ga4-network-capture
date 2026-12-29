@@ -21,3 +21,4 @@ dist/
 server/data/
 server/node_modules/
 server/.env
+record-server/data/

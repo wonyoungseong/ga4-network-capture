@@ -86,6 +86,33 @@ body {
   gap: 12px;
 }
 
+.server-record {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #252526;
+  border-bottom: 1px solid #3c3c3c;
+}
+
+.server-record .server-record-on {
+  background: #a1260d;
+  border-color: #be1100;
+}
+
+#server-record-name {
+  overflow-wrap: anywhere;
+}
+
+#server-record-status {
+  color: #89d185;
+}
+
+#server-record-status.server-record-error {
+  color: #f48771;
+}
+
 .toolbar-left,
 .toolbar-right {
   display: flex;
