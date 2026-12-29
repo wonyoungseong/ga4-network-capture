@@ -17,8 +17,8 @@ let tabId;
 // Counts belong to it; rows queued for an older one are still sent.
 let recording = null;
 let page = { host: '', browser: '' };  // the inspected page, for the scenario name
-let savedNames = [];  // names given by the panels of every tab
-let ownNames = [];  // names given by this panel, which count even when they could not be saved
+let savedNames = [];  // hashes of the names given by the panels of every tab
+let ownNames = [];  // hashes of the names given by this panel, which count even when they could not be saved
 let connected = false;
 let flushing = false;
 let sentRequests = 0;
@@ -91,6 +91,13 @@ async function saveNames(names) {
   }
 }
 
+/** FNV-1a. A name is remembered as this only, because its host can turn out to hold an ID; a collision just adds a number */
+function hashName(name) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193);
+  return hash >>> 0;
+}
+
 const maskHost = (host) => maskValue(host, [...tabIds]);
 
 /** Such as 20261228-1930_example.test_u1234_memo, with -2, -3 … before the memo when the name is taken */
@@ -100,22 +107,20 @@ function scenarioName({ from, host, browser, memo }) {
   const base = [d.getFullYear() + month + day + '-' + hour + minute, maskHost(host), browser && 'u' + browser].filter(Boolean).join('_');
   for (let n = 1; ; n++) {
     const name = base + (n > 1 ? '-' + n : '') + (memo && '_' + memo);
-    if (!savedNames.includes(name) && !ownNames.includes(name)) return name;
+    const hash = hashName(name);
+    if (!savedNames.includes(hash) && !ownNames.includes(hash)) return name;
   }
 }
 
-/** Name a recording, or rename it. Its rows wait in the queue meanwhile; the lock keeps two panels from taking one name */
+/** Name a recording, or rename it; an earlier name stays taken, as rows may be stored under it. Its rows wait in the queue meanwhile; the lock keeps two panels from taking one name */
 async function assignName(target) {
-  const replaced = target.scenario;
   target.scenario = null;
   const assign = async () => {
     await loadNames();
-    savedNames = savedNames.filter((name) => name !== replaced);
-    ownNames = ownNames.filter((name) => name !== replaced);
     target.shownHost = maskHost(target.host);
     const name = scenarioName(target);
-    ownNames = [...ownNames, name].slice(-MAX_USED_NAMES);
-    await saveNames([...savedNames, name].slice(-MAX_USED_NAMES));
+    ownNames = [...ownNames, hashName(name)].slice(-MAX_USED_NAMES);
+    await saveNames([...savedNames, hashName(name)].slice(-MAX_USED_NAMES));
     target.scenario = name;
   };
   try {
@@ -209,6 +214,10 @@ async function flush() {
     while (queue.length > 0) {
       const { kind, rows, recording: { scenario }, recording: sentFor } = queue[0];
       if (scenario === null) break;  // still being named
+      if (maskHost(sentFor.host) !== sentFor.shownHost) {  // an earlier recording, whose host holds an ID seen since
+        assignName(sentFor);
+        break;
+      }
       const response = await fetch(SERVER + '/' + kind, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

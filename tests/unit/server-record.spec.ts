@@ -223,12 +223,11 @@ test('names each recording by its start time, host and browser, with an optional
     await on();
     expect(off()).toBe('추천 이름: 20261228-1930_example.test_u1234-2_장바구니');
     expect(saved[NAMES]).toHaveLength(3);
-    saved[NAMES] = ['20261228-1931_example.test_u1234'];
 
     // A later start gets its own time, not the one last shown
     ui.memo.value = '';
     now += 60000;
-    expect(await on()).toBe('기록 이름: 20261228-1931_example.test_u1234-2');
+    expect(await on()).toBe('기록 이름: 20261228-1931_example.test_u1234');
     now += 60000;
     expect(off()).toBe('추천 이름: 20261228-1932_example.test_u1234');
 
@@ -280,9 +279,12 @@ test('keeps an ID value that is part of the host out of the name', async () => {
   const { chrome, listeners, saved } = fakeChrome(page);
   g.chrome = chrome;
   define('navigator', fakeLocks());
-  g.setInterval = () => {};
+  let tick = () => {};
+  g.setInterval = (handler: () => void) => { tick = handler; };
+  let online = true;
   const sent: any[] = [];
   g.fetch = async (url: string, init: any) => {
+    if (!online) throw new Error('offline');
     if (url.endsWith('/health')) return Response.json({ service: 'ga4-record-server' });
     const rows = Object.values(JSON.parse(init.body)).flat();
     sent.push(...rows);
@@ -305,13 +307,13 @@ test('keeps an ID value that is part of the host out of the name', async () => {
     expect(new Set(sent.map((row) => row.scenario)).size).toBe(1);
     expect(JSON.stringify([sent, saved])).not.toContain('member123');
 
-    // Seen after the name was settled: renamed, and the old name is forgotten
+    // Seen after the name was settled: renamed
     page.host = 'member456.example.test';
     listeners.navigated('https://member456.example.test/');
     ui.toggle.click();
     ui.toggle.click();
     await settle();
-    expect(JSON.stringify(saved)).toContain('member456');
+    expect(ui.name.textContent).toContain('member456');
     listeners.message({ type: 'PAGE_CLICK', click: { time: Date.now(), url: 'https://member456.example.test/?user_id=member456', tag: 'a', id: '', classes: '', steps: [], text: '', attributes: [], x: 1, y: 2, href: '' } }, { tab: { id: TAB }, frameId: 0 });
     await settle();
     expect(sent).toHaveLength(3);
@@ -323,12 +325,47 @@ test('keeps an ID value that is part of the host out of the name', async () => {
     listeners.navigated('https://member789.example.test/');
     recordRequest(withUid('member789'));
     expect(ui.name.textContent).toContain('[masked]');
+
+    // Seen in a later recording, while rows of an earlier one still wait for the server
+    page.host = 'member321.example.test';
+    listeners.navigated('https://member321.example.test/');
+    online = false;
+    tick();
+    await settle();
+    sent.length = 0;
+    ui.toggle.click();
+    recordRequest(request());
+    await settle();
+    expect(ui.name.textContent).toContain('member321');
+    ui.toggle.click();
+    ui.toggle.click();
+    recordRequest(withUid('member321'));
+    await settle();
+    expect(sent).toHaveLength(0);
+    online = true;
+    tick();
+    await settle();
+    expect(sent).toHaveLength(2);
+    expect(new Set(sent.map((row) => row.scenario)).size).toBe(2);
+    expect(JSON.stringify([sent, saved])).not.toContain('member321');
   } finally {
     Object.assign(g, original);
     delete g.chrome;
     define('navigator', navigatorBefore);
   }
 });
+
+/** Two panels of one browser: each page loads its own copy of the module */
+function loadPanels() {
+  const file = require.resolve('../../src/panel/modules/server-record.js');
+  return [1, 2].map(() => {
+    delete require.cache[file];
+    const ui = fakeUi();
+    const panel = require(file);
+    panel.initServerRecord(ui);
+    return { ui, record: panel.recordRequest };
+  });
+}
 
 test('gives two panels that start together different names', async () => {
   const g = globalThis as any;
@@ -339,22 +376,52 @@ test('gives two panels that start together different names', async () => {
   g.setInterval = () => {};
   g.fetch = async () => { throw new Error('offline'); };
   try {
-    const panels = [];
-    const file = require.resolve('../../src/panel/modules/server-record.js');
-    for (let i = 0; i < 2; i++) {
-      delete require.cache[file];  // each panel page loads its own copy
-      const ui = fakeUi();
-      require(file).initServerRecord(ui);
-      panels.push(ui);
-    }
+    const panels = loadPanels();
     await settle();
-    panels.forEach((ui) => ui.toggle.click());
+    panels.forEach(({ ui }) => ui.toggle.click());
     await settle();
-    const [one, two] = panels.map((ui) => ui.name.textContent);
+    const [one, two] = panels.map(({ ui }) => ui.name.textContent);
     expect(one).toMatch(/^기록 이름: \d{8}-\d{4}_example\.test$/);
     expect(two).toBe(one + '-2');
     expect(saved[NAMES]).toHaveLength(2);
   } finally {
+    Object.assign(g, original);
+    delete g.chrome;
+    define('navigator', navigatorBefore);
+  }
+});
+
+test('keeps a name taken after its recording was renamed', async () => {
+  const g = globalThis as any;
+  const original = { setInterval: g.setInterval, fetch: g.fetch };
+  const { now } = Date;
+  const time = now();
+  g.chrome = fakeChrome({ host: 'member123.example.test', cookie: '' }).chrome;
+  define('navigator', fakeLocks());
+  g.setInterval = () => {};
+  const sent: string[] = [];
+  g.fetch = async (url: string, init: any) => {
+    if (url.endsWith('/health')) return Response.json({ service: 'ga4-record-server' });
+    const rows = JSON.parse(init.body).events;
+    sent.push(...rows.map((row: any) => row.scenario));
+    return Response.json({ stored: rows.length, duplicates: 0 });
+  };
+  try {
+    Date.now = () => time;  // both start in the same minute
+    const [one, two] = loadPanels();
+    await settle();
+    one.ui.toggle.click();
+    one.record(request());
+    await settle();
+    one.record(request({ url: 'https://www.google-analytics.com/g/collect?v=2&tid=G-T&en=e&uid=member123' }));
+    await settle();
+    expect(sent[0]).toMatch(/_member123\.example\.test$/);
+    expect(sent[1]).toMatch(/_\[masked\]$/);
+    two.ui.toggle.click();
+    await settle();
+    expect(two.ui.name.textContent).toBe('기록 이름: ' + sent[0] + '-2');
+  } finally {
+    Date.now = now;
     Object.assign(g, original);
     delete g.chrome;
     define('navigator', navigatorBefore);
