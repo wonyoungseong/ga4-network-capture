@@ -2,22 +2,23 @@
  * Server record: sends the inspected tab's GA4 events and clicks to the local record server.
  * All state lives in this panel, so closing the tab or DevTools ends the recording.
  */
-import { maskValue, toClickRecord, toRecords } from '../../utils/record-mask.js';
+import { clickIds, maskValue, requestIds, toClickRecord, toRecords } from '../../utils/record-mask.js';
 
 const SERVER = 'http://127.0.0.1:8790';
 const USED_NAMES_KEY = 'ga4_server_record_names';
 const MAX_USED_NAMES = 50;
 
 const seen = new Set();
-const queue = [];  // one entry per request or click: { kind: 'events' | 'clicks', rows, session }
+const queue = [];  // one entry per request or click: { kind: 'events' | 'clicks', rows, recording }
+const tabIds = new Set();  // ID values seen in this tab, which must not show in a scenario name
 let elements;
 let tabId;
-let startedAt = null;  // null while off
-let scenario = '';
+// The latest recording: { from, to (Infinity while on), host, browser, memo, shownHost, scenario (null until it is named) }.
+// Counts belong to it; rows queued for an older one are still sent.
+let recording = null;
 let page = { host: '', browser: '' };  // the inspected page, for the scenario name
-let usedNames = [];
-let clickPeriod = null;  // the latest recording: { from, to, scenario, session }
-let session = 0;  // counts belong to the latest recording; older queued requests are still sent
+let savedNames = [];  // names given by the panels of every tab
+let ownNames = [];  // names given by this panel, which count even when they could not be saved
 let connected = false;
 let flushing = false;
 let sentRequests = 0;
@@ -36,6 +37,12 @@ export function initServerRecord(deps) {
     readPage();
   });
   chrome.runtime.onMessage.addListener(recordClick);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes[USED_NAMES_KEY]) return;
+    savedNames = changes[USED_NAMES_KEY].newValue ?? [];
+    render();
+  });
+  loadNames().then(render);
   checkServer();
   readPage();
   setInterval(() => {
@@ -67,47 +74,83 @@ function readPage() {
   });
 }
 
-/** Names already given, shared by the panels of every tab */
-function loadUsedNames() {
+async function loadNames() {
   try {
-    const saved = JSON.parse(localStorage.getItem(USED_NAMES_KEY));
-    if (Array.isArray(saved)) usedNames = saved;
-  } catch {
-    // no storage: this panel's own names still count
+    savedNames = (await chrome.storage.local.get(USED_NAMES_KEY))[USED_NAMES_KEY] ?? [];
+  } catch (e) {
+    console.warn('[GA4 Capture] Server record: used names not readable:', e.message);
   }
-  return usedNames;
 }
 
-function saveUsedName(name) {
-  usedNames = [...loadUsedNames(), name].slice(-MAX_USED_NAMES);
+async function saveNames(names) {
   try {
-    localStorage.setItem(USED_NAMES_KEY, JSON.stringify(usedNames));
+    await chrome.storage.local.set({ [USED_NAMES_KEY]: names });
+    savedNames = names;
   } catch (e) {
     console.warn('[GA4 Capture] Server record: scenario name not remembered:', e.message);
   }
 }
 
+const maskHost = (host) => maskValue(host, [...tabIds]);
+
 /** Such as 20261228-1930_example.test_u1234_memo, with -2, -3 … before the memo when the name is taken */
-function scenarioName(time) {
-  const d = new Date(time);
+function scenarioName({ from, host, browser, memo }) {
+  const d = new Date(from);
   const [month, day, hour, minute] = [d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, '0'));
-  const base = [d.getFullYear() + month + day + '-' + hour + minute, maskValue(page.host), page.browser && 'u' + page.browser].filter(Boolean).join('_');
-  const memo = elements.memo.value.trim();
-  const used = loadUsedNames();
+  const base = [d.getFullYear() + month + day + '-' + hour + minute, maskHost(host), browser && 'u' + browser].filter(Boolean).join('_');
   for (let n = 1; ; n++) {
     const name = base + (n > 1 ? '-' + n : '') + (memo && '_' + memo);
-    if (!used.includes(name)) return name;
+    if (!savedNames.includes(name) && !ownNames.includes(name)) return name;
   }
 }
 
+/** Name a recording, or rename it. Its rows wait in the queue meanwhile; the lock keeps two panels from taking one name */
+async function assignName(target) {
+  const replaced = target.scenario;
+  target.scenario = null;
+  const assign = async () => {
+    await loadNames();
+    savedNames = savedNames.filter((name) => name !== replaced);
+    ownNames = ownNames.filter((name) => name !== replaced);
+    target.shownHost = maskHost(target.host);
+    const name = scenarioName(target);
+    ownNames = [...ownNames, name].slice(-MAX_USED_NAMES);
+    await saveNames([...savedNames, name].slice(-MAX_USED_NAMES));
+    target.scenario = name;
+  };
+  try {
+    await navigator.locks.request(USED_NAMES_KEY, assign);
+  } catch (e) {
+    console.warn('[GA4 Capture] Server record: named without a lock:', e.message);
+    if (target.scenario === null) await assign();
+  }
+  if (maskHost(target.host) !== target.shownHost) return assignName(target);  // an ID was seen while saving
+  render();
+  flush();
+}
+
+/** Remember the ID values of a request or click; a recording whose name turns out to hold one is renamed */
+function learnIds(readIds) {
+  try {
+    readIds().forEach((id) => tabIds.add(id));
+  } catch {
+    return;  // not readable: counted as failed when it is recorded
+  }
+  if (recording?.scenario && maskHost(recording.host) !== recording.shownHost) assignName(recording);
+  render();
+}
+
+const isOn = () => recording?.to === Infinity;
+
 /** Queue a captured request if this tab is being recorded */
 export function recordRequest(request) {
-  if (startedAt === null || request.tabId !== tabId) return;
-  if (Date.parse(request.timestamp) < startedAt || seen.has(request.id)) return;
+  if (request.tabId !== tabId || seen.has(request.id)) return;
+  learnIds(() => requestIds(request));
+  if (!isOn() || Date.parse(request.timestamp) < recording.from) return;
   seen.add(request.id);
   try {
-    const records = toRecords(request, scenario);
-    if (records.length > 0) queue.push({ kind: 'events', rows: records, session });
+    const records = toRecords(request, recording.scenario);
+    if (records.length > 0) queue.push({ kind: 'events', rows: records, recording });
   } catch (e) {
     console.error('[GA4 Capture] Server record: request not readable:', e.message);
     failed++;
@@ -118,14 +161,14 @@ export function recordRequest(request) {
 
 /** Queue a click reported by content/click-capture.js if this tab is being recorded */
 function recordClick(message, sender) {
-  if (message?.type !== 'PAGE_CLICK' || clickPeriod === null || sender.tab?.id !== tabId) return;
+  if (message?.type !== 'PAGE_CLICK' || sender.tab?.id !== tabId) return;
   const { click } = message;
-  const { from, to, scenario, session } = clickPeriod;
+  const pageUrl = sender.frameId === 0 ? click.url : sender.tab.url;
+  learnIds(() => clickIds(click, pageUrl));
   // Judged by when it was made: a click can arrive just after the recording was switched off
-  if (click.time < from || click.time > to) return;
+  if (recording === null || click.time < recording.from || click.time > recording.to) return;
   try {
-    const pageUrl = sender.frameId === 0 ? click.url : sender.tab.url;
-    queue.push({ kind: 'clicks', rows: [toClickRecord(click, { clickId: crypto.randomUUID(), tabId, scenario, pageUrl })], session });
+    queue.push({ kind: 'clicks', rows: [toClickRecord(click, { clickId: crypto.randomUUID(), tabId, scenario: recording.scenario, pageUrl })], recording });
   } catch (e) {
     console.error('[GA4 Capture] Server record: click not readable:', e.message);
     failed++;
@@ -135,19 +178,17 @@ function recordClick(message, sender) {
 }
 
 function toggle() {
-  if (startedAt !== null) {
-    startedAt = null;
-    clickPeriod.to = Date.now();
+  if (isOn()) {
+    recording.to = Date.now();
   } else {
-    startedAt = Date.now();
-    scenario = scenarioName(startedAt);
-    saveUsedName(scenario);
-    session++;
-    clickPeriod = { from: startedAt, to: Infinity, scenario, session };
+    recording = { ...nextRecording(), to: Infinity, scenario: null };
     sentRequests = sentEvents = sentClicks = 0;
+    assignName(recording);
   }
   render();
 }
+
+const nextRecording = () => ({ from: Date.now(), ...page, memo: elements.memo.value.trim() });
 
 async function checkServer() {
   try {
@@ -166,11 +207,12 @@ async function flush() {
   flushing = true;
   try {
     while (queue.length > 0) {
-      const { kind, rows, session: sentSession } = queue[0];
+      const { kind, rows, recording: { scenario }, recording: sentFor } = queue[0];
+      if (scenario === null) break;  // still being named
       const response = await fetch(SERVER + '/' + kind, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ [kind]: rows }),
+        body: JSON.stringify({ [kind]: rows.map((row) => ({ ...row, scenario })) }),
         signal: AbortSignal.timeout(5000)
       });
       if (response.status >= 500) throw new Error('HTTP ' + response.status);
@@ -181,7 +223,7 @@ async function flush() {
       queue.shift();
       if (!response.ok) {
         failed++;
-      } else if (sentSession === session) {
+      } else if (sentFor === recording) {
         if (kind === 'clicks') {
           sentClicks++;
         } else {
@@ -200,12 +242,12 @@ async function flush() {
 }
 
 function render() {
-  const on = startedAt !== null;
+  const on = isOn();
   elements.toggle.textContent = on ? '서버 기록 끄기' : '서버 기록 켜기';
   elements.toggle.classList.toggle('btn-primary', !on);
   elements.toggle.classList.toggle('server-record-on', on);
   elements.memo.disabled = on;
-  elements.name.textContent = on ? '기록 이름: ' + scenario : '추천 이름: ' + scenarioName(Date.now());
+  elements.name.textContent = on ? '기록 이름: ' + (recording.scenario ?? '정하는 중') : '추천 이름: ' + scenarioName(nextRecording());
   elements.status.textContent = connected ? '서버 연결됨' : '서버 연결 안 됨';
   elements.status.classList.toggle('server-record-error', !connected);
   elements.count.textContent = '탭 ' + tabId + ' · 보낸 요청 ' + sentRequests + '건 (이벤트 ' + sentEvents + '건) · 클릭 ' + sentClicks + '건' +
