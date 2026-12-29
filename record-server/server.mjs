@@ -63,6 +63,16 @@ function localDate(time) {
   return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
 }
 
+/** A date and time as milliseconds; without a zone it is this PC's local time. NaN when malformed */
+function parseTime(text) {
+  const match = /^(\d{4}-\d{2}-\d{2})[T ]((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?)(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/.exec(text);
+  if (!match) return NaN;
+  const [, date, time, zone = ''] = match;
+  const day = new Date(date + 'T00:00Z');
+  if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== date) return NaN;  // Date turns 02-30 into 03-02
+  return Date.parse(date + 'T' + time + zone);
+}
+
 function readRows(file) {
   return fs.readFileSync(file, 'utf8').split('\n').flatMap((line) => {
     try {
@@ -125,16 +135,24 @@ function openStore(dataDir, prefix, keyOf) {
     .filter((name) => isWanted(fileName.exec(name)[1]))
     .flatMap((name) => readRows(path.join(dataDir, name)));
 
-  function find(query) {
+  function find(query, [from, to]) {
     const date = query.get('date');
     const tabId = query.get('tabId');
     const scenario = query.get('scenario');
     return read((day) => date === null || day === date)
-      .filter((row) => (tabId === null || String(row.tabId) === tabId) && (scenario === null || row.scenario === scenario));
+      .filter((row) => (tabId === null || String(row.tabId) === tabId) && (scenario === null || row.scenario === scenario))
+      .filter((row) => (!query.has('from') && !query.has('to')) || (Date.parse(row.time) >= from && Date.parse(row.time) <= to));
   }
 
   return { store, read, find };
 }
+
+/** [from, to] in milliseconds, both inclusive; null when one is malformed or they are reversed */
+function readRange(query) {
+  const [from, to] = [['from', -Infinity], ['to', Infinity]].map(([name, open]) => query.has(name) ? parseTime(query.get(name)) : open);
+  return from <= to ? [from, to] : null;
+}
+const RANGE_ERROR = 'from and to must be like 2026-12-28T19:30, optionally with seconds and Z or an offset (write + as %2B), and from must not be after to';
 
 export function createRecordServer(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -158,6 +176,24 @@ export function createRecordServer(dataDir) {
     });
   }
 
+  /** Every scenario with its first and last time and its counts, oldest first */
+  function listScenarios() {
+    const byName = new Map();
+    for (const [kind, store] of [['events', eventStore], ['clicks', clickStore]]) {
+      for (const row of store.read(() => true)) {
+        const time = Date.parse(row.time);
+        if (Number.isNaN(time) || !isText(row.scenario)) continue;  // a line edited by hand
+        const entry = byName.get(row.scenario) ?? { first: time, last: time, events: 0, clicks: 0 };
+        entry.first = Math.min(entry.first, time);
+        entry.last = Math.max(entry.last, time);
+        entry[kind]++;
+        byName.set(row.scenario, entry);
+      }
+    }
+    return [...byName].sort(([, a], [, b]) => a.first - b.first).map(([scenario, { first, last, events, clicks }]) =>
+      ({ scenario, firstTime: new Date(first).toISOString(), lastTime: new Date(last).toISOString(), events, clicks }));
+  }
+
   async function handle(req) {
     // A web page must not reach this server, by its own origin or through a rebound host name
     const origin = req.headers.origin;
@@ -167,14 +203,22 @@ export function createRecordServer(dataDir) {
     const url = new URL(req.url, 'http://127.0.0.1');
     const route = req.method + ' ' + url.pathname;
     if (route === 'GET /health') return [200, { service: 'ga4-record-server' }];
+    if (route === 'GET /scenarios') {
+      const scenarios = listScenarios();
+      return [200, { count: scenarios.length, scenarios }];
+    }
     if (route === 'GET /events') {
-      const events = eventStore.find(url.searchParams);
+      const range = readRange(url.searchParams);
+      if (!range) return [400, { error: RANGE_ERROR }];
+      const events = eventStore.find(url.searchParams, range);
       return [200, { count: events.length, events }];
     }
     if (route === 'GET /clicks') {
       const seconds = Number(url.searchParams.get('window') ?? DEFAULT_WINDOW);
       if (!(seconds > 0 && seconds <= MAX_WINDOW)) return [400, { error: 'window must be seconds, more than 0 and at most ' + MAX_WINDOW }];
-      const clicks = withEvents(clickStore.find(url.searchParams), seconds);
+      const range = readRange(url.searchParams);
+      if (!range) return [400, { error: RANGE_ERROR }];
+      const clicks = withEvents(clickStore.find(url.searchParams, range), seconds);
       return [200, { count: clicks.length, window: seconds, clicks }];
     }
     if (route === 'POST /events' || route === 'POST /clicks') {

@@ -32,7 +32,8 @@ export function getElements() {
 
     // Server record elements
     btnServerRecord: document.getElementById('btn-server-record'),
-    serverRecordScenario: document.getElementById('server-record-scenario'),
+    serverRecordMemo: document.getElementById('server-record-memo'),
+    serverRecordName: document.getElementById('server-record-name'),
     serverRecordStatus: document.getElementById('server-record-status'),
     serverRecordCount: document.getElementById('server-record-count'),
 
