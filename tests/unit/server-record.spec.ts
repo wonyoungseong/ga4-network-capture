@@ -19,16 +19,16 @@ class FakeElement {
 }
 
 /** The panel's Chrome APIs, with a page whose cookies a test can change */
-function fakeChrome(page: { cookie: string | null }) {
+function fakeChrome(page: { cookie: string | null; host?: string }) {
   const saved: Record<string, any> = {};
-  const listeners = { message: (_message: unknown, _sender: unknown) => {}, navigated: (_url: string) => {} };
+  const listeners = { message: (_message: unknown, _sender: unknown) => {}, navigated: (_url: string) => {}, namesChanged: (_changes: object, _area: string) => {} };
   const chrome = {
     devtools: {
       inspectedWindow: {
         tabId: TAB,
         eval(code: string, done: (result: unknown, error?: unknown) => void) {
           if (page.cookie === null) return done(undefined, { isError: true });
-          done(new Function('document', 'return ' + code)({ cookie: page.cookie }));
+          done(new Function('location', 'document', 'return ' + code)({ hostname: page.host ?? 'example.test' }, { cookie: page.cookie }));
         }
       },
       network: { onNavigated: { addListener(handler: typeof listeners.navigated) { listeners.navigated = handler; } } }
@@ -39,7 +39,7 @@ function fakeChrome(page: { cookie: string | null }) {
         async get(key: string) { await tickOnce(); return { [key]: saved[key] }; },
         async set(items: object) { await tickOnce(); Object.assign(saved, items); }
       },
-      onChanged: { addListener(_handler: unknown) {} }
+      onChanged: { addListener(handler: typeof listeners.namesChanged) { listeners.namesChanged = handler; } }
     }
   };
   return { chrome, listeners, saved };
@@ -187,7 +187,7 @@ test('records only the switched-on tab and confirms every request with the serve
   }
 });
 
-test('names each recording by its start time and browser, with an optional memo', async () => {
+test('names each recording by its start time, host and browser, with an optional memo', async () => {
   const g = globalThis as any;
   const original = { setInterval: g.setInterval, fetch: g.fetch, Date };
   let now = new Date(2026, 11, 28, 19, 30, 5).getTime();
@@ -211,42 +211,50 @@ test('names each recording by its start time and browser, with an optional memo'
     const off = () => { ui.toggle.click(); return shown(); };
 
     // Shown before the start, and only the last 4 digits of the client ID
-    expect(shown()).toBe('추천 이름: 20261228-1930_u1234');
-    expect(await on()).toBe('기록 이름: 20261228-1930_u1234');
+    expect(shown()).toBe('추천 이름: 20261228-1930_example.test_u1234');
+    expect(await on()).toBe('기록 이름: 20261228-1930_example.test_u1234');
     expect(ui.memo.disabled).toBe(true);
 
     // The same minute gets another name, also with a memo and in a panel that knows only the storage
-    expect(off()).toBe('추천 이름: 20261228-1930_u1234-2');
+    expect(off()).toBe('추천 이름: 20261228-1930_example.test_u1234-2');
     await on();
     ui.memo.value = ' 장바구니 ';
-    expect(off()).toBe('추천 이름: 20261228-1930_u1234_장바구니');
+    expect(off()).toBe('추천 이름: 20261228-1930_example.test_u1234_장바구니');
     await on();
-    expect(off()).toBe('추천 이름: 20261228-1930_u1234-2_장바구니');
+    expect(off()).toBe('추천 이름: 20261228-1930_example.test_u1234-2_장바구니');
     expect(saved[NAMES]).toHaveLength(3);
 
     // A later start gets its own time, not the one last shown
     ui.memo.value = '';
     now += 60000;
-    expect(await on()).toBe('기록 이름: 20261228-1931_u1234');
+    expect(await on()).toBe('기록 이름: 20261228-1931_example.test_u1234');
     now += 60000;
-    expect(off()).toBe('추천 이름: 20261228-1932_u1234');
+    expect(off()).toBe('추천 이름: 20261228-1932_example.test_u1234');
 
     // What cannot be read is left out, and the recording still starts
     for (const cookie of ['', '_ga=member-0099', '_ga=GA1.1.amp-AbC1234', 'x_ga=GA1.1.1.1700001234']) {
       page.cookie = cookie;
       tick();
-      expect(shown()).toBe('추천 이름: 20261228-1932');
+      expect(shown()).toBe('추천 이름: 20261228-1932_example.test');
     }
     page.cookie = '_ga=GA1.2-2.1234567890.1700005678';
     tick();
-    expect(shown()).toBe('추천 이름: 20261228-1932_u5678');
+    expect(shown()).toBe('추천 이름: 20261228-1932_example.test_u5678');
     page.cookie = null;
-    listeners.navigated('https://other.test/');
+    listeners.navigated('https://other.test/path');
+    expect(shown()).toBe('추천 이름: 20261228-1932_other.test');
+    listeners.navigated('about:blank');
     expect(await on()).toBe('기록 이름: 20261228-1932');
     off();
+    expect(shown()).toBe('추천 이름: 20261228-1932-2');
+
+    // A name given by another panel is no longer suggested
+    listeners.namesChanged({ [NAMES]: { newValue: ['20261228-1932', '20261228-1932-2'] } }, 'local');
+    expect(shown()).toBe('추천 이름: 20261228-1932-3');
+    listeners.namesChanged({ [NAMES]: { newValue: ['20261228-1932'] } }, 'local');
 
     // A page that answers with something else adds nothing
-    for (const answer of ['1234567890.1700001234', 'any text', ['1234']]) {
+    for (const answer of ['any text', ['any text', '1234567890.1700001234']]) {
       chrome.devtools.inspectedWindow.eval = (_code, done) => done(answer);
       tick();
       expect(shown()).toBe('추천 이름: 20261228-1932-2');
@@ -289,7 +297,7 @@ test('gives two panels that start together different names', async () => {
     panels.forEach((ui) => ui.toggle.click());
     await settle();
     const [one, two] = panels.map((ui) => ui.name.textContent);
-    expect(one).toMatch(/^기록 이름: \d{8}-\d{4}$/);
+    expect(one).toMatch(/^기록 이름: \d{8}-\d{4}_example\.test$/);
     expect(two).toBe(one + '-2');
     expect(saved[NAMES]).toHaveLength(2);
   } finally {

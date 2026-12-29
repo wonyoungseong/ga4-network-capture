@@ -2,7 +2,7 @@
  * Server record: sends the inspected tab's GA4 events and clicks to the local record server.
  * All state lives in this panel, so closing the tab or DevTools ends the recording.
  */
-import { toClickRecord, toRecords } from '../../utils/record-mask.js';
+import { maskValue, toClickRecord, toRecords } from '../../utils/record-mask.js';
 
 const SERVER = 'http://127.0.0.1:8790';
 const USED_NAMES_KEY = 'ga4_server_record_names';
@@ -12,10 +12,10 @@ const seen = new Set();
 const queue = [];  // one entry per request or click: { kind: 'events' | 'clicks', rows, recording }
 let elements;
 let tabId;
-// The latest recording: { from, to (Infinity while on), browser, memo, scenario (null until it is named) }.
+// The latest recording: { from, to (Infinity while on), host, browser, memo, scenario (null until it is named) }.
 // Counts belong to it; rows queued for an older one are still sent.
 let recording = null;
-let browser = '';  // last 4 digits of the inspected page's _ga client ID, or '' when it has none
+let page = { host: '', browser: '' };  // the inspected page; browser is the last 4 digits of its _ga client ID
 let savedNames = [];  // names given by the panels of every tab
 let ownNames = [];  // names given by this panel, which count even when they could not be saved
 let connected = false;
@@ -30,10 +30,10 @@ export function initServerRecord(deps) {
   tabId = chrome.devtools.inspectedWindow.tabId;
   elements.toggle.addEventListener('click', toggle);
   elements.memo.addEventListener('input', render);
-  chrome.devtools.network.onNavigated.addListener(() => {
-    browser = '';
+  chrome.devtools.network.onNavigated.addListener((url) => {
+    page = { host: URL.canParse(url) ? new URL(url).hostname : '', browser: '' };
     render();
-    readBrowser();
+    readPage();
   });
   chrome.runtime.onMessage.addListener(recordClick);
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -43,28 +43,32 @@ export function initServerRecord(deps) {
   });
   loadNames().then(render);
   checkServer();
-  readBrowser();
+  readPage();
   setInterval(() => {
     checkServer();
-    readBrowser();
+    readPage();
   }, 3000);
   render();
 }
 
 /** Runs in the inspected page, so that only the last 4 digits of the _ga client ID ever leave it */
-function browserMark() {
+function pageInfo() {
+  let browser = '';
   try {
-    return /(?:^|;\s*)_ga=GA\d+\.[\d-]+\.\d+\.\d*(\d{4})(?:;|$)/.exec(document.cookie)?.[1] ?? '';
+    browser = /(?:^|;\s*)_ga=GA\d+\.[\d-]+\.\d+\.\d*(\d{4})(?:;|$)/.exec(document.cookie)?.[1] ?? '';
   } catch {
-    return '';  // a sandboxed page has no cookies
+    // a sandboxed page has no cookies
   }
+  return [location.hostname, browser];
 }
 
-/** Without an answer the last known mark stays; onNavigated has already cleared what belonged to an earlier page */
-function readBrowser() {
-  chrome.devtools.inspectedWindow.eval('(' + browserMark + ')()', (result) => {
-    if (typeof result !== 'string') return;
-    browser = /^\d{4}$/.test(result) ? result : '';  // the page can tamper with the answer
+/** Without an answer the last known page stays; onNavigated has already cleared what belonged to an earlier one */
+function readPage() {
+  chrome.devtools.inspectedWindow.eval('(' + pageInfo + ')()', (result) => {
+    if (!Array.isArray(result)) return;
+    const [host, browser] = result.map(String);
+    // The page can tamper with the answer
+    page = { host: /^[a-z0-9._:[\]-]{1,253}$/i.test(host) ? host : '', browser: /^\d{4}$/.test(browser) ? browser : '' };
     render();
   });
 }
@@ -86,11 +90,14 @@ async function saveNames(names) {
   }
 }
 
-/** Such as 20261228-1930_u1234_memo, with -2, -3 … before the memo when the name is taken */
-function scenarioName({ from, browser, memo }) {
+/**
+ * Such as 20261228-1930_example.test_u1234_memo, with -2, -3 … before the memo when the name is taken.
+ * The host is kept on purpose, also where a site puts a user name in it: the recordings are the tester's own activity.
+ */
+function scenarioName({ from, host, browser, memo }) {
   const d = new Date(from);
   const [month, day, hour, minute] = [d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, '0'));
-  const base = d.getFullYear() + month + day + '-' + hour + minute + (browser && '_u' + browser);
+  const base = [d.getFullYear() + month + day + '-' + hour + minute, maskValue(host), browser && 'u' + browser].filter(Boolean).join('_');
   for (let n = 1; ; n++) {
     const name = base + (n > 1 ? '-' + n : '') + (memo && '_' + memo);
     if (!savedNames.includes(name) && !ownNames.includes(name)) return name;
@@ -162,7 +169,7 @@ function toggle() {
   render();
 }
 
-const nextRecording = () => ({ from: Date.now(), browser, memo: elements.memo.value.trim() });
+const nextRecording = () => ({ from: Date.now(), ...page, memo: elements.memo.value.trim() });
 
 async function checkServer() {
   try {
